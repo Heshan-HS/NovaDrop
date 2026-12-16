@@ -1,0 +1,10 @@
+name: notch_shared
+description: Shared offline LAN/Hotspot discovery and high-speed transfer protocol for NotchDrop.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  path: ^1.9.0
