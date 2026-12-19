@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:notch_shared/notch_protocol.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -12,13 +13,49 @@ import 'package:uuid/uuid.dart';
 
 import 'win32_notch_helper.dart';
 
+enum PhoneAlertType { notification, call, battery, clipboard }
+
+class PhoneAlert {
+  final PhoneAlertType type;
+  final String deviceId;
+  final String deviceName;
+  final String title;
+  final String body;
+  final String? appName;
+  final String? notifId;
+  final bool canReply;
+  final String? otpCode;
+  final DateTime timestamp;
+
+  PhoneAlert({
+    required this.type,
+    required this.deviceId,
+    required this.deviceName,
+    required this.title,
+    required this.body,
+    this.appName,
+    this.notifId,
+    this.canReply = false,
+    this.otpCode,
+    DateTime? timestamp,
+  }) : timestamp = timestamp ?? DateTime.now();
+}
+
 /// Manages offline Hotspot/LAN discovery, pairing, high-speed file streaming,
-/// and firewall-proof WebSocket reverse-pull for Phone -> Laptop transfers.
+/// multi-phone WebSockets, live notifications/calls/OTP, and reverse-pull.
 class PcTransferService extends ChangeNotifier {
   static const _prefDeviceId = 'notch_pc_device_id';
   static const _prefPairToken = 'notch_pc_pair_token';
   static const _prefPairedDevices = 'notch_pc_paired_devices';
   static const _prefSaveDir = 'notch_pc_save_dir';
+
+  final bool isFollower;
+  PcTransferService({this.isFollower = false});
+
+  void Function(Map<String, dynamic> data)? onRemoteMediaSync;
+  void Function(Map<String, dynamic> data)? onRemoteSpectrumSync;
+  Future<void> Function(Map<String, dynamic> action)? onMasterMediaAction;
+  Map<String, dynamic>? Function()? buildMediaSyncPayload;
 
   late String deviceId;
   late String deviceName;
@@ -30,13 +67,22 @@ class PcTransferService extends ChangeNotifier {
   String? activeTargetDeviceId;
 
   TransferState? currentTransfer;
+  PhoneAlert? activeAlert;
   HttpServer? _httpServer;
   RawDatagramSocket? _udpSocket;
-  WebSocket? _phoneWs;
-  String? _connectedWsIp;
+  final Map<String, WebSocket> _phoneSockets = {};
+  final Map<String, String> _phoneSocketIps = {};
+  final List<WebSocket> _uiSyncSockets = [];
+  bool _followerStopped = false;
+  final Map<String, ({int level, bool charging})> deviceBatteries = {};
+  final Set<String> _recentEventKeys = {};
+  final Map<String, int> _lastEventSeq = {};
 
   Timer? _discoveryTimer;
+  Timer? _eventPollTimer;
   Timer? _clearTransferTimer;
+  Timer? _clearAlertTimer;
+  int _probeCycle = 0;
   bool _initialized = false;
 
   bool get isAnyPhoneOnline => onlineDeviceIps.isNotEmpty;
@@ -93,10 +139,203 @@ class PcTransferService extends ChangeNotifier {
       } catch (_) {}
     }
 
+    if (isFollower) {
+      _connectFollowerSync();
+      notifyListeners();
+      return;
+    }
+
     await _startHttpServer();
     await _startUdpDiscovery();
     _startDiscoveryLoop();
     notifyListeners();
+  }
+
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    if (!isFollower) {
+      _broadcastUiSync();
+    }
+  }
+
+  Map<String, dynamic> _buildSyncSnapshot() => {
+        'type': 'state',
+        'onlineDeviceIps': onlineDeviceIps,
+        'activeTargetDeviceId': activeTargetDeviceId,
+        'saveDirectory': saveDirectory,
+        'pairedDevices': pairedDevices.map((d) => d.toJson()).toList(),
+        'activeAlert': activeAlert == null
+            ? null
+            : {
+                'type': activeAlert!.type.name,
+                'deviceId': activeAlert!.deviceId,
+                'deviceName': activeAlert!.deviceName,
+                'appName': activeAlert!.appName,
+                'title': activeAlert!.title,
+                'body': activeAlert!.body,
+                'notifId': activeAlert!.notifId,
+                'canReply': activeAlert!.canReply,
+                'otpCode': activeAlert!.otpCode,
+              },
+        'currentTransfer': currentTransfer == null
+            ? null
+            : {
+                'id': currentTransfer!.id,
+                'fileName': currentTransfer!.fileName,
+                'totalBytes': currentTransfer!.totalBytes,
+                'transferredBytes': currentTransfer!.transferredBytes,
+                'speedBytesPerSec': currentTransfer!.speedBytesPerSec,
+                'direction': currentTransfer!.direction.name,
+                'status': currentTransfer!.status.name,
+                'peerName': currentTransfer!.peerName,
+                'savedPath': currentTransfer!.savedPath,
+                'error': currentTransfer!.error,
+              },
+      };
+
+  void broadcastSyncFrame(Map<String, dynamic> payload) {
+    if (isFollower || _uiSyncSockets.isEmpty) return;
+    final msg = jsonEncode(payload);
+    final dead = <WebSocket>[];
+    for (final ws in _uiSyncSockets) {
+      try {
+        ws.add(msg);
+      } catch (_) {
+        dead.add(ws);
+      }
+    }
+    for (final ws in dead) {
+      _uiSyncSockets.remove(ws);
+    }
+  }
+
+  void _broadcastUiSync() {
+    if (_uiSyncSockets.isEmpty) return;
+    broadcastSyncFrame(_buildSyncSnapshot());
+  }
+
+  Future<void> _connectFollowerSync() async {
+    while (!_followerStopped) {
+      try {
+        final ws = await WebSocket.connect(
+          'ws://127.0.0.1:${NotchPorts.windowsServer}/notch-sync',
+        ).timeout(const Duration(seconds: 2));
+        await for (final raw in ws) {
+          final data = jsonDecode(raw as String) as Map<String, dynamic>;
+          final type = data['type'] as String?;
+          if (type == 'exit') {
+            _followerStopped = true;
+            exit(0);
+          } else if (type == 'state') {
+            _applySyncSnapshot(data);
+          } else if (type == 'media') {
+            onRemoteMediaSync?.call(data);
+          } else if (type == 'media_spectrum') {
+            onRemoteSpectrumSync?.call(data);
+          }
+        }
+      } catch (_) {}
+      if (!_followerStopped) {
+        await Future.delayed(const Duration(milliseconds: 1200));
+      }
+    }
+  }
+
+  void _applySyncSnapshot(Map<String, dynamic> data) {
+    onlineDeviceIps
+      ..clear()
+      ..addAll(Map<String, String>.from(
+          (data['onlineDeviceIps'] as Map?) ?? const {}));
+    activeTargetDeviceId = data['activeTargetDeviceId'] as String?;
+    final dir = data['saveDirectory'] as String?;
+    if (dir != null) saveDirectory = dir;
+
+    pairedDevices.clear();
+    for (final item in (data['pairedDevices'] as List<dynamic>? ?? const [])) {
+      pairedDevices.add(PairedDevice.fromJson(item as Map<String, dynamic>));
+    }
+
+    final a = data['activeAlert'] as Map<String, dynamic>?;
+    activeAlert = a == null
+        ? null
+        : PhoneAlert(
+            type: PhoneAlertType.values.firstWhere(
+              (e) => e.name == a['type'],
+              orElse: () => PhoneAlertType.notification,
+            ),
+            deviceId: a['deviceId'] as String,
+            deviceName: a['deviceName'] as String,
+            appName: a['appName'] as String?,
+            title: a['title'] as String,
+            body: a['body'] as String,
+            notifId: a['notifId'] as String?,
+            canReply: (a['canReply'] as bool?) ?? false,
+            otpCode: a['otpCode'] as String?,
+          );
+
+    final t = data['currentTransfer'] as Map<String, dynamic>?;
+    currentTransfer = t == null
+        ? null
+        : TransferState(
+            id: t['id'] as String,
+            fileName: t['fileName'] as String,
+            totalBytes: (t['totalBytes'] as num).toInt(),
+            transferredBytes: (t['transferredBytes'] as num).toInt(),
+            speedBytesPerSec: (t['speedBytesPerSec'] as num).toDouble(),
+            direction: TransferDirection.values.firstWhere(
+              (e) => e.name == t['direction'],
+              orElse: () => TransferDirection.incoming,
+            ),
+            status: TransferStatus.values.firstWhere(
+              (e) => e.name == t['status'],
+              orElse: () => TransferStatus.transferring,
+            ),
+            peerName: t['peerName'] as String,
+            savedPath: t['savedPath'] as String?,
+            error: t['error'] as String?,
+          );
+    super.notifyListeners();
+  }
+
+  Future<void> sendFollowerAction(Map<String, dynamic> payload) =>
+      _sendFollowerAction(payload);
+
+  Future<void> _sendFollowerAction(Map<String, dynamic> payload) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+    try {
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${NotchPorts.windowsServer}/notch-action'),
+      );
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(payload));
+      await req.close();
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  void selectTargetDevice(String id) {
+    if (isFollower) {
+      _sendFollowerAction({'action': 'setTarget', 'deviceId': id});
+      return;
+    }
+    activeTargetDeviceId = id;
+    notifyListeners();
+  }
+
+  void exitAll() {
+    if (isFollower) {
+      _sendFollowerAction({'action': 'exitAll'});
+      return;
+    }
+    for (final ws in _uiSyncSockets) {
+      try {
+        ws.add(jsonEncode({'type': 'exit'}));
+      } catch (_) {}
+    }
+    Future.delayed(const Duration(milliseconds: 120), () => exit(0));
   }
 
   Future<void> _savePairedDevices() async {
@@ -145,6 +384,57 @@ class PcTransferService extends ChangeNotifier {
 
   Future<void> _handleHttpRequest(HttpRequest req) async {
     try {
+      if (req.uri.path == '/notch-sync' &&
+          (req.connectionInfo?.remoteAddress.isLoopback ?? false)) {
+        final ws = await WebSocketTransformer.upgrade(req);
+        _uiSyncSockets.add(ws);
+        ws.add(jsonEncode(_buildSyncSnapshot()));
+        final mediaPayload = buildMediaSyncPayload?.call();
+        if (mediaPayload != null) {
+          ws.add(jsonEncode(mediaPayload));
+        }
+        ws.listen(null,
+            onDone: () => _uiSyncSockets.remove(ws),
+            onError: (_) => _uiSyncSockets.remove(ws));
+        return;
+      }
+
+      if (req.method == 'POST' &&
+          req.uri.path == '/notch-action' &&
+          (req.connectionInfo?.remoteAddress.isLoopback ?? false)) {
+        final body = await utf8.decoder.bind(req).join();
+        final data = jsonDecode(body) as Map<String, dynamic>;
+        final action = data['action'] as String?;
+        if (action == 'dismissAlert') {
+          dismissAlert();
+        } else if (action == 'pauseAutoHide') {
+          pauseAlertAutoHide();
+        } else if (action == 'pushClipboard') {
+          pushClipboardToPhone((data['text'] as String?) ?? '');
+        } else if (action == 'reply') {
+          sendNotificationReply(
+            data['deviceId'] as String,
+            data['notifId'] as String,
+            (data['text'] as String?) ?? '',
+          );
+        } else if (action == 'setTarget') {
+          selectTargetDevice(data['deviceId'] as String);
+        } else if (action == 'sendPaths') {
+          final paths = List<String>.from(data['paths'] as List? ?? const []);
+          unawaited(sendPaths(paths));
+        } else if (action == 'mediaControl' ||
+            action == 'setVolume' ||
+            action == 'toggleMute') {
+          await onMasterMediaAction?.call(data);
+        } else if (action == 'exitAll') {
+          exitAll();
+        }
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..close();
+        return;
+      }
+
       if (req.method == 'GET' && req.uri.path == '/ping') {
         req.response
           ..statusCode = HttpStatus.ok
@@ -188,6 +478,34 @@ class PcTransferService extends ChangeNotifier {
             'deviceId': deviceId,
             'name': deviceName,
           }))
+          ..close();
+        return;
+      }
+
+      if (req.method == 'POST' && req.uri.path == '/event') {
+        final token = req.headers.value(NotchHeaders.pairToken);
+        if (!_isAuthorized(token, null)) {
+          req.response
+            ..statusCode = HttpStatus.forbidden
+            ..close();
+          return;
+        }
+        final body = await utf8.decoder.bind(req).join();
+        final data = jsonDecode(body) as Map<String, dynamic>;
+        final phoneId = (data['deviceId'] as String?) ?? 'android';
+        final type = data['type'] as String?;
+        if (type == 'notification') {
+          await _handleIncomingNotification(phoneId, data);
+        } else if (type == 'call') {
+          _handleIncomingCall(phoneId, data);
+        } else if (type == 'battery') {
+          _handleBatteryEvent(phoneId, data);
+        } else if (type == 'clipboard_push') {
+          await _handleClipboardPush(phoneId, data);
+        }
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..write('OK')
           ..close();
         return;
       }
@@ -273,7 +591,7 @@ class PcTransferService extends ChangeNotifier {
       _savePairedDevices();
     }
     onlineDeviceIps[phoneId] = ip;
-    _ensurePhoneWebSocket(ip, dev.pairToken);
+    _ensurePhoneWebSocket(phoneId, ip, dev.pairToken);
     if (notify) notifyListeners();
   }
 
@@ -287,7 +605,7 @@ class PcTransferService extends ChangeNotifier {
     if (ip != null) {
       onlineDeviceIps[peer.deviceId] = ip;
       activeTargetDeviceId ??= peer.deviceId;
-      _ensurePhoneWebSocket(ip, peer.pairToken);
+      _ensurePhoneWebSocket(peer.deviceId, ip, peer.pairToken);
     }
     await _savePairedDevices();
     notifyListeners();
@@ -328,17 +646,87 @@ class PcTransferService extends ChangeNotifier {
     _discoveryTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       _probePhones();
     });
+    _eventPollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
+      _pollOnlinePhoneEvents();
+    });
+  }
+
+  Future<void> _pollOnlinePhoneEvents() async {
+    if (onlineDeviceIps.isEmpty) return;
+    final snapshot = Map<String, String>.from(onlineDeviceIps);
+    for (final entry in snapshot.entries) {
+      final phoneId = entry.key;
+      final ip = entry.value;
+      final since = _lastEventSeq[phoneId] ?? 0;
+      for (final port in [48903, NotchPorts.androidServer]) {
+        final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 800);
+        try {
+          final req = await client.getUrl(
+            Uri.parse('http://$ip:$port/events?since=$since'),
+          );
+          req.headers.set(NotchHeaders.pairToken, NotchPorts.lanKey);
+          final res = await req.close().timeout(const Duration(milliseconds: 900));
+          if (res.statusCode == 200) {
+            final body = await utf8.decoder.bind(res).join();
+            final json = jsonDecode(body) as Map<String, dynamic>;
+            final list = (json['events'] as List<dynamic>?) ?? [];
+            for (final raw in list) {
+              final data = Map<String, dynamic>.from(raw as Map);
+              final seq = (data['seq'] as num?)?.toInt() ?? 0;
+              if (seq > (_lastEventSeq[phoneId] ?? 0)) {
+                _lastEventSeq[phoneId] = seq;
+              }
+              if (since == 0) {
+                final ts = (data['timestamp'] as num?)?.toInt() ?? 0;
+                final ageMs = DateTime.now().millisecondsSinceEpoch - ts;
+                if (ts == 0 || ageMs > 15000) continue;
+              }
+              final type = data['type'] as String?;
+              if (type == 'notification') {
+                await _handleIncomingNotification(phoneId, data);
+              } else if (type == 'call') {
+                _handleIncomingCall(phoneId, data);
+              } else if (type == 'battery') {
+                _handleBatteryEvent(phoneId, data);
+              }
+            }
+            break; // succeeded on this port
+          }
+        } catch (_) {
+        } finally {
+          client.close(force: true);
+        }
+      }
+    }
   }
 
   Future<void> _probePhones() async {
-    // 1. Always probe Default Gateways (Android Hotspot AP IP is the Gateway!)
+    _probeCycle++;
+    // 1. Always probe Default Gateways (Hotspot AP IP) + last known IPs
     final candidates = <String>{};
     final gateways = await Win32NotchHelper.getDefaultGatewayIps();
     candidates.addAll(gateways);
 
-    // 2. Also probe last known IPs of paired devices
     for (final d in pairedDevices) {
       if (d.lastKnownIp != null) candidates.add(d.lastKnownIp!);
+    }
+
+    // 2. Also sweep local /24 subnet on cycle 1 or every 3rd cycle to catch
+    //    secondary phones (e.g. Infinix on Huawei Hotspot) even if UDP is blocked!
+    if (_probeCycle == 1 || _probeCycle % 3 == 0) {
+      final localIps = await Win32NotchHelper.getLocalIpv4Addresses();
+      for (final local in localIps) {
+        final parts = local.split('.');
+        if (parts.length == 4 &&
+            (local.startsWith('192.168.') || local.startsWith('10.'))) {
+          final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+          for (var i = 1; i <= 254; i++) {
+            final ip = '$prefix.$i';
+            if (ip != local) candidates.add(ip);
+          }
+          break; // sweep primary Wi-Fi subnet
+        }
+      }
     }
 
     // 3. Send UDP broadcast fallback
@@ -355,30 +743,42 @@ class PcTransferService extends ChangeNotifier {
       } catch (_) {}
     }
 
-    // 4. Probe each candidate directly via HTTP /ping
+    // 4. Probe known paired devices + gateways with generous 1500ms timeout
+    //    (phones in Wi-Fi power-save take 500-900ms to wake!), and fast-sweep
+    //    unknown subnet IPs at 350ms.
+    final priorityIps = <String>{
+      ...gateways,
+      ...onlineDeviceIps.values,
+      for (final d in pairedDevices)
+        if (d.lastKnownIp != null) d.lastKnownIp!,
+    };
+    final sweepIps = candidates.where((ip) => !priorityIps.contains(ip)).toList();
+
     final seenOnline = <String, String>{};
-    for (final ip in candidates) {
-      try {
-        final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 800);
-        final req = await client.getUrl(Uri.parse('http://$ip:${NotchPorts.androidServer}/ping'));
-        final res = await req.close().timeout(const Duration(milliseconds: 900));
-        if (res.statusCode == 200) {
-          final body = await utf8.decoder.bind(res).join();
-          final json = jsonDecode(body) as Map<String, dynamic>;
-          if (json['app'] == 'notchdrop' && json['platform'] == 'android') {
-            final phoneId = json['deviceId'] as String?;
-            final phoneName = (json['name'] as String?) ?? 'Android Phone';
-            if (phoneId != null) {
-              _registerDiscoveredPhone(phoneId, phoneName, ip, notify: false);
-              seenOnline[phoneId] = ip;
-            }
-          }
+    await Future.wait(priorityIps.map((ip) async {
+      final result = await _pingPhone(ip, timeoutMs: 1500);
+      if (result != null) {
+        _registerDiscoveredPhone(result.id, result.name, ip, notify: false);
+        seenOnline[result.id] = ip;
+      }
+    }));
+
+    for (var i = 0; i < sweepIps.length; i += 42) {
+      final batch = sweepIps.sublist(i, (i + 42).clamp(0, sweepIps.length));
+      await Future.wait(batch.map((ip) async {
+        final result = await _pingPhone(ip, timeoutMs: 350);
+        if (result != null) {
+          _registerDiscoveredPhone(result.id, result.name, ip, notify: false);
+          seenOnline[result.id] = ip;
         }
-        client.close();
-      } catch (_) {}
+      }));
     }
 
-    // Update online map if changed
+    // Preserve currently connected WebSocket phones if they didn't answer in this sweep
+    for (final entry in _phoneSocketIps.entries) {
+      seenOnline.putIfAbsent(entry.key, () => entry.value);
+    }
+
     if (!mapEquals(onlineDeviceIps, seenOnline)) {
       onlineDeviceIps
         ..clear()
@@ -387,15 +787,49 @@ class PcTransferService extends ChangeNotifier {
     }
   }
 
-  /// Maintains an outbound WebSocket to the Android phone so even if Windows
-  /// Firewall blocks incoming ports, Phone -> Laptop transfers pull outbound!
-  Future<void> _ensurePhoneWebSocket(String phoneIp, String token) async {
-    if (_phoneWs != null && _connectedWsIp == phoneIp) return;
+  Future<({String id, String name})?> _pingPhone(String ip,
+      {int timeoutMs = 450}) async {
+    final localIps = await Win32NotchHelper.getLocalIpv4Addresses();
+    for (final port in [NotchPorts.androidServer, 48903]) {
+      final client = HttpClient()
+        ..connectionTimeout = Duration(milliseconds: timeoutMs);
+      try {
+        final req = await client.getUrl(Uri.parse('http://$ip:$port/ping'));
+        if (localIps.isNotEmpty) {
+          req.headers.set('x-laptop-ip', localIps.first);
+        }
+        final res = await req
+            .close()
+            .timeout(Duration(milliseconds: timeoutMs + 150));
+        if (res.statusCode == 200) {
+          final body = await utf8.decoder.bind(res).join();
+          final json = jsonDecode(body) as Map<String, dynamic>;
+          if (json['app'] == 'notchdrop' && json['platform'] == 'android') {
+            final phoneId = json['deviceId'] as String?;
+            final phoneName = (json['name'] as String?) ?? 'Android Phone';
+            if (phoneId != null) return (id: phoneId, name: phoneName);
+          }
+        }
+      } catch (_) {
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
+  /// Maintains outbound WebSockets to ALL online Android phones so notifications,
+  /// calls, OTPs, quick replies, and reverse-pull file transfers work seamlessly.
+  Future<void> _ensurePhoneWebSocket(
+      String phoneId, String phoneIp, String token) async {
+    if (_phoneSockets.containsKey(phoneId) && _phoneSocketIps[phoneId] == phoneIp) {
+      return;
+    }
     try {
-      _phoneWs?.close();
+      await _phoneSockets[phoneId]?.close();
     } catch (_) {}
 
-    _connectedWsIp = phoneIp;
+    _phoneSocketIps[phoneId] = phoneIp;
     try {
       final localIps = await Win32NotchHelper.getLocalIpv4Addresses();
       final wsUrl = Uri.parse(
@@ -406,14 +840,16 @@ class PcTransferService extends ChangeNotifier {
         '&port=${NotchPorts.windowsServer}'
         '&ip=${Uri.encodeComponent(localIps.isNotEmpty ? localIps.first : '')}',
       );
-      _phoneWs = await WebSocket.connect(wsUrl.toString())
+      final ws = await WebSocket.connect(wsUrl.toString())
           .timeout(const Duration(seconds: 3));
+      _phoneSockets[phoneId] = ws;
 
-      _phoneWs!.listen(
+      ws.listen(
         (message) async {
           try {
             final data = jsonDecode(message as String) as Map<String, dynamic>;
-            if (data['type'] == 'pull_request') {
+            final type = data['type'] as String?;
+            if (type == 'pull_request') {
               await _pullFromPhone(
                 phoneIp: phoneIp,
                 token: token,
@@ -422,24 +858,208 @@ class PcTransferService extends ChangeNotifier {
                 totalBytes: (data['fileSize'] as num?)?.toInt() ?? 0,
                 peerName: (data['peerName'] as String?) ?? 'Android Phone',
               );
+            } else if (type == 'notification') {
+              await _handleIncomingNotification(phoneId, data);
+            } else if (type == 'call') {
+              _handleIncomingCall(phoneId, data);
+            } else if (type == 'battery') {
+              _handleBatteryEvent(phoneId, data);
+            } else if (type == 'clipboard_push') {
+              await _handleClipboardPush(phoneId, data);
             }
           } catch (e) {
             debugPrint('WS message error: $e');
           }
         },
         onDone: () {
-          _phoneWs = null;
-          _connectedWsIp = null;
+          _phoneSockets.remove(phoneId);
+          _phoneSocketIps.remove(phoneId);
         },
         onError: (_) {
-          _phoneWs = null;
-          _connectedWsIp = null;
+          _phoneSockets.remove(phoneId);
+          _phoneSocketIps.remove(phoneId);
         },
       );
     } catch (_) {
-      _phoneWs = null;
-      _connectedWsIp = null;
+      _phoneSockets.remove(phoneId);
+      _phoneSocketIps.remove(phoneId);
     }
+  }
+
+  Future<void> _handleIncomingNotification(
+      String phoneId, Map<String, dynamic> data) async {
+    final notifId = data['notifId'] as String?;
+    final ts = data['timestamp']?.toString() ?? '';
+    final dedupeKey = 'n_${notifId ?? data['title']}_$ts';
+    if (_recentEventKeys.contains(dedupeKey)) return;
+    _recentEventKeys.add(dedupeKey);
+    if (_recentEventKeys.length > 80) _recentEventKeys.clear();
+
+    final otp = data['otp'] as String?;
+    if (otp != null && otp.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: otp));
+    }
+    if (activeAlert?.type == PhoneAlertType.call) return;
+    final appName = (data['appName'] as String?) ?? 'Notification';
+    final title = (data['title'] as String?) ?? appName;
+    final body = (data['text'] as String?) ?? '';
+    _showAlert(
+      PhoneAlert(
+        type: PhoneAlertType.notification,
+        deviceId: phoneId,
+        deviceName: (data['deviceName'] as String?) ?? 'Phone',
+        appName: appName,
+        title: otp != null ? 'OTP Copied: $otp' : title,
+        body: otp != null ? '$appName • $body' : body,
+        notifId: data['notifId'] as String?,
+        canReply: (data['canReply'] as bool?) ?? false,
+        otpCode: otp,
+      ),
+      duration: Duration(seconds: (data['canReply'] == true) ? 14 : 8),
+    );
+  }
+
+  void _handleIncomingCall(String phoneId, Map<String, dynamic> data) {
+    final state = data['state'] as String?;
+    if (state == 'ringing') {
+      final caller = (data['caller'] as String?) ?? 'Incoming Call';
+      final number = (data['number'] as String?) ?? '';
+      _showAlert(
+        PhoneAlert(
+          type: PhoneAlertType.call,
+          deviceId: phoneId,
+          deviceName: (data['deviceName'] as String?) ?? 'Phone',
+          title: 'Incoming Call • $caller',
+          body: number.isNotEmpty && number != caller ? number : 'Ringing on your phone',
+        ),
+        duration: null,
+      );
+    } else if (activeAlert?.type == PhoneAlertType.call &&
+        activeAlert?.deviceId == phoneId) {
+      dismissAlert();
+    }
+  }
+
+  void _handleBatteryEvent(String phoneId, Map<String, dynamic> data) {
+    final level = (data['level'] as num?)?.toInt();
+    final charging = (data['charging'] as bool?) ?? false;
+    if (level == null) return;
+    final prev = deviceBatteries[phoneId];
+    deviceBatteries[phoneId] = (level: level, charging: charging);
+
+    // Notify on 100% charged or <=15% low battery transitions
+    if (charging && level == 100 && prev?.level != 100) {
+      _showAlert(
+        PhoneAlert(
+          type: PhoneAlertType.battery,
+          deviceId: phoneId,
+          deviceName: (data['deviceName'] as String?) ?? 'Phone',
+          title: '${data['deviceName'] ?? 'Phone'} Battery 100%',
+          body: 'Fully charged — safe to unplug.',
+        ),
+        duration: const Duration(seconds: 7),
+      );
+    } else if (!charging && level <= 15 && (prev == null || prev.level > 15)) {
+      _showAlert(
+        PhoneAlert(
+          type: PhoneAlertType.battery,
+          deviceId: phoneId,
+          deviceName: (data['deviceName'] as String?) ?? 'Phone',
+          title: '${data['deviceName'] ?? 'Phone'} Low Battery ($level%)',
+          body: 'Plug in charger soon.',
+        ),
+        duration: const Duration(seconds: 7),
+      );
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _handleClipboardPush(
+      String phoneId, Map<String, dynamic> data) async {
+    final text = data['text'] as String?;
+    if (text == null || text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    _showAlert(
+      PhoneAlert(
+        type: PhoneAlertType.clipboard,
+        deviceId: phoneId,
+        deviceName: (data['deviceName'] as String?) ?? 'Phone',
+        title: 'Clipboard from ${data['deviceName'] ?? 'Phone'}',
+        body: text,
+      ),
+      duration: const Duration(seconds: 5),
+    );
+  }
+
+  void _showAlert(PhoneAlert alert, {Duration? duration = const Duration(seconds: 8)}) {
+    _clearAlertTimer?.cancel();
+    activeAlert = alert;
+    notifyListeners();
+    if (duration != null) {
+      _clearAlertTimer = Timer(duration, () {
+        activeAlert = null;
+        notifyListeners();
+      });
+    }
+  }
+
+  void pauseAlertAutoHide() {
+    if (isFollower) {
+      _sendFollowerAction({'action': 'pauseAutoHide'});
+      return;
+    }
+    _clearAlertTimer?.cancel();
+  }
+
+  void dismissAlert() {
+    if (isFollower) {
+      _sendFollowerAction({'action': 'dismissAlert'});
+      return;
+    }
+    _clearAlertTimer?.cancel();
+    activeAlert = null;
+    notifyListeners();
+  }
+
+  bool sendNotificationReply(String phoneId, String notifId, String replyText) {
+    if (isFollower) {
+      if (replyText.trim().isEmpty) return false;
+      _sendFollowerAction({
+        'action': 'reply',
+        'deviceId': phoneId,
+        'notifId': notifId,
+        'text': replyText.trim(),
+      });
+      return true;
+    }
+    final ws = _phoneSockets[phoneId];
+    if (ws == null || replyText.trim().isEmpty) return false;
+    ws.add(jsonEncode({
+      'type': 'reply_notification',
+      'notifId': notifId,
+      'text': replyText.trim(),
+    }));
+    dismissAlert();
+    return true;
+  }
+
+  bool pushClipboardToPhone(String text) {
+    if (isFollower) {
+      if (text.trim().isEmpty) return false;
+      _sendFollowerAction({'action': 'pushClipboard', 'text': text});
+      return true;
+    }
+    final target = activeTarget;
+    final ws = target != null
+        ? _phoneSockets[target.deviceId]
+        : (_phoneSockets.values.isNotEmpty ? _phoneSockets.values.first : null);
+    if (ws == null || text.trim().isEmpty) return false;
+    ws.add(jsonEncode({
+      'type': 'clipboard_push',
+      'text': text,
+    }));
+    return true;
   }
 
   Future<void> _pullFromPhone({
@@ -539,6 +1159,10 @@ class PcTransferService extends ChangeNotifier {
 
   /// Sends dropped files or directories to the active (or specified) Android phone.
   Future<void> sendPaths(List<String> paths, {PairedDevice? targetOverride}) async {
+    if (isFollower) {
+      await _sendFollowerAction({'action': 'sendPaths', 'paths': paths});
+      return;
+    }
     final target = targetOverride ?? activeTarget;
     if (target == null) {
       _setErrorState('No phone paired. Click Pair QR first.');
@@ -691,10 +1315,14 @@ class PcTransferService extends ChangeNotifier {
   @override
   void dispose() {
     _discoveryTimer?.cancel();
+    _eventPollTimer?.cancel();
     _clearTransferTimer?.cancel();
+    _clearAlertTimer?.cancel();
     _httpServer?.close(force: true);
     _udpSocket?.close();
-    _phoneWs?.close();
+    for (final ws in _phoneSockets.values) {
+      ws.close();
+    }
     super.dispose();
   }
 }

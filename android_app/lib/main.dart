@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:notch_shared/notch_protocol.dart';
@@ -63,15 +64,29 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final AndroidTransferService _service = AndroidTransferService();
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
   bool _bgServiceRunning = false;
+  bool _notifAccessEnabled = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bootstrap();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshNotifAccess();
+    }
+  }
+
+  Future<void> _refreshNotifAccess() async {
+    final enabled = await _service.isNotificationAccessEnabled();
+    if (mounted) setState(() => _notifAccessEnabled = enabled);
   }
 
   Future<void> _bootstrap() async {
@@ -80,6 +95,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _service.addListener(_onServiceChanged);
     await _startForegroundKeepAlive();
     _initShareIntentListener();
+    await _refreshNotifAccess();
     if (mounted) setState(() {});
   }
 
@@ -88,9 +104,15 @@ class _HomeScreenState extends State<HomeScreen> {
       Permission.notification,
       Permission.camera,
       Permission.storage,
+      Permission.phone,
+      Permission.contacts,
     ].request();
 
     if (Platform.isAndroid) {
+      final bat = await Permission.ignoreBatteryOptimizations.status;
+      if (!bat.isGranted) {
+        await Permission.ignoreBatteryOptimizations.request();
+      }
       final info = await DeviceInfoPlugin().androidInfo;
       if (info.version.sdkInt >= 30) {
         final manage = await Permission.manageExternalStorage.status;
@@ -234,6 +256,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _shareSub?.cancel();
     _service.removeListener(_onServiceChanged);
     super.dispose();
@@ -335,16 +358,85 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(width: 10),
               OutlinedButton.icon(
-                onPressed: _openQrScanner,
+                onPressed: () async {
+                  final data = await Clipboard.getData(Clipboard.kTextPlain);
+                  final text = data?.text ?? '';
+                  if (text.trim().isEmpty) {
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Clipboard is empty')),
+                    );
+                    return;
+                  }
+                  _service.sendClipboardToLaptop(text);
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Clipboard sent to Laptop!'),
+                      backgroundColor: Color(0xFF10B981),
+                    ),
+                  );
+                },
                 style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14)),
                 ),
-                icon: const Icon(Icons.qr_code_2_rounded),
-                label: const Text('Pair QR'),
+                icon: const Icon(Icons.content_paste_go_rounded),
+                label: const Text('Paste PC'),
               ),
             ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141418),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _notifAccessEnabled
+                    ? const Color(0xFF10B981).withValues(alpha: 0.4)
+                    : Colors.amber.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  _notifAccessEnabled
+                      ? Icons.notifications_active_rounded
+                      : Icons.notifications_off_rounded,
+                  size: 18,
+                  color: _notifAccessEnabled
+                      ? const Color(0xFF10B981)
+                      : Colors.amber,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'PC Notch Alerts & WhatsApp Reply',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                      Text(
+                        _notifAccessEnabled
+                            ? 'Active (No Dev Options needed)'
+                            : 'Tap Enable to mirror WhatsApp, Calls & OTPs',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.white.withValues(alpha: 0.6),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  onPressed: _service.openNotificationAccessSettings,
+                  child: Text(_notifAccessEnabled ? 'Settings' : 'Enable'),
+                ),
+              ],
+            ),
           ),
 
           if (t != null) ...[

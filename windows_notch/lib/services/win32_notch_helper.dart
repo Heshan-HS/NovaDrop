@@ -117,7 +117,9 @@ class Win32NotchHelper {
 
   /// Returns true when a real app (e.g. YouTube fullscreen or a game) is fullscreen.
   /// Explicitly ignores the Windows Desktop (Progman / WorkerW) and Taskbar!
-  static bool isForegroundFullscreen() {
+  static bool isForegroundFullscreen({
+    ({double left, double top, double width, double height})? monitorRect,
+  }) {
     final fg = GetForegroundWindow();
     if (fg.isNull) return false;
     if (_notchHwnd != null && fg == _notchHwnd) return false;
@@ -136,6 +138,12 @@ class Win32NotchHelper {
         }
       }
       if (!GetWindowRect(fg, rect).value) return false;
+      if (monitorRect != null) {
+        return rect.ref.left <= monitorRect.left + 2 &&
+            rect.ref.top <= monitorRect.top + 2 &&
+            rect.ref.right >= monitorRect.left + monitorRect.width - 2 &&
+            rect.ref.bottom >= monitorRect.top + monitorRect.height - 2;
+      }
       final screenW = GetSystemMetrics(SM_CXSCREEN);
       final screenH = GetSystemMetrics(SM_CYSCREEN);
       return rect.ref.left <= 0 &&

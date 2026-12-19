@@ -30,9 +30,19 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_BUILD=${FLUTT
 # Disable Windows macros that collide with C++ standard library functions.
 target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 
+# Native SMTC + WASAPI Media Bridge (compiled with C++/WinRT exceptions enabled)
+add_library(nova_media_bridge STATIC
+  "media_bridge.cpp"
+  "media_bridge.h"
+)
+target_compile_features(nova_media_bridge PUBLIC cxx_std_17)
+target_compile_options(nova_media_bridge PRIVATE /W4 /EHsc)
+target_compile_definitions(nova_media_bridge PRIVATE "NOMINMAX" "UNICODE" "_UNICODE")
+target_link_libraries(nova_media_bridge PRIVATE "windowsapp.lib" "mmdevapi.lib" "ole32.lib")
+
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
-target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
+target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app nova_media_bridge)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 

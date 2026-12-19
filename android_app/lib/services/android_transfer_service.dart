@@ -115,7 +115,57 @@ class AndroidTransferService extends ChangeNotifier {
 
     await _startServer();
     await _startUdpResponder();
+    _startNativeEventListener();
     notifyListeners();
+  }
+
+  void _startNativeEventListener() {
+    _nativeEventSub?.cancel();
+    _nativeEventSub = _eventChannel.receiveBroadcastStream().listen((raw) {
+      if (raw is! Map) return;
+      final event = Map<String, dynamic>.from(raw);
+      if (event['type'] == 'battery') {
+        lastBatteryLevel = (event['level'] as num?)?.toInt();
+        lastBatteryCharging = (event['charging'] as bool?) ?? false;
+      }
+      event['deviceId'] = deviceId;
+      event['deviceName'] = deviceName;
+      _broadcastToLaptops(event);
+    }, onError: (_) {});
+  }
+
+  void _broadcastToLaptops(Map<String, dynamic> payload) {
+    final encoded = jsonEncode(payload);
+    for (final ws in _laptopSockets.values) {
+      try {
+        ws.add(encoded);
+      } catch (_) {}
+    }
+  }
+
+  Future<bool> isNotificationAccessEnabled() async {
+    try {
+      return await _mediaChannel.invokeMethod<bool>('isNotificationAccessEnabled') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> openNotificationAccessSettings() async {
+    try {
+      await _mediaChannel.invokeMethod('openNotificationAccessSettings');
+    } catch (_) {}
+  }
+
+  void sendClipboardToLaptop(String text) {
+    if (text.trim().isEmpty) return;
+    _broadcastToLaptops({
+      'type': 'clipboard_push',
+      'deviceId': deviceId,
+      'deviceName': deviceName,
+      'text': text,
+    });
   }
 
   Future<void> _resolveSaveDirectory() async {
@@ -177,6 +227,19 @@ class AndroidTransferService extends ChangeNotifier {
   Future<void> _handleRequest(HttpRequest req) async {
     try {
       if (req.method == 'GET' && req.uri.path == '/ping') {
+        final reportedLaptopIp = req.headers.value('x-laptop-ip') ??
+            req.connectionInfo?.remoteAddress.address ??
+            '';
+        final cleanIp = reportedLaptopIp.replaceFirst('::ffff:', '');
+        if (cleanIp.isNotEmpty && !cleanIp.startsWith('127.')) {
+          try {
+            await _mediaChannel.invokeMethod('saveLaptopTarget', {
+              'laptopIp': cleanIp,
+              'deviceId': deviceId,
+              'deviceName': deviceName,
+            });
+          } catch (_) {}
+        }
         req.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType.json
@@ -186,6 +249,31 @@ class AndroidTransferService extends ChangeNotifier {
             'deviceId': deviceId,
             'name': deviceName,
           }))
+          ..close();
+        return;
+      }
+
+      if (req.method == 'GET' && req.uri.path == '/events') {
+        final token = req.headers.value(NotchHeaders.pairToken);
+        if (!_isAuthorizedToken(token, null)) {
+          req.response
+            ..statusCode = HttpStatus.forbidden
+            ..close();
+          return;
+        }
+        final since = int.tryParse(req.uri.queryParameters['since'] ?? '0') ?? 0;
+        List<dynamic> events = [];
+        try {
+          events = await _mediaChannel.invokeMethod<List<dynamic>>(
+                'getEventsSince',
+                {'since': since},
+              ) ??
+              [];
+        } catch (_) {}
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'events': events}))
           ..close();
         return;
       }
@@ -211,7 +299,18 @@ class AndroidTransferService extends ChangeNotifier {
         final ws = await WebSocketTransformer.upgrade(req);
         if (laptopId != null) {
           _laptopSockets[laptopId] = ws;
-          onlineLaptopIps[laptopId] = remoteIp;
+          final rawSocketIp = req.connectionInfo?.remoteAddress.address ?? '';
+          final socketIp = rawSocketIp.replaceFirst('::ffff:', '');
+          final cleanRemoteIp = remoteIp.replaceFirst('::ffff:', '');
+          final targetPushIp = socketIp.isNotEmpty ? socketIp : cleanRemoteIp;
+          onlineLaptopIps[laptopId] = targetPushIp;
+          try {
+            await _mediaChannel.invokeMethod('saveLaptopTarget', {
+              'laptopIp': targetPushIp,
+              'deviceId': deviceId,
+              'deviceName': deviceName,
+            });
+          } catch (_) {}
           final idx = pairedLaptops.indexWhere((d) => d.deviceId == laptopId);
           if (idx >= 0) {
             pairedLaptops[idx].lastKnownIp = remoteIp;
@@ -229,8 +328,37 @@ class AndroidTransferService extends ChangeNotifier {
           }
           notifyListeners();
 
+          if (lastBatteryLevel != null) {
+            ws.add(jsonEncode({
+              'type': 'battery',
+              'deviceId': deviceId,
+              'deviceName': deviceName,
+              'level': lastBatteryLevel,
+              'charging': lastBatteryCharging,
+            }));
+          }
+
           ws.listen(
-            (_) {},
+            (msg) async {
+              try {
+                final data = jsonDecode(msg as String) as Map<String, dynamic>;
+                if (data['type'] == 'reply_notification') {
+                  final notifId = data['notifId'] as String?;
+                  final text = data['text'] as String?;
+                  if (notifId != null && text != null && text.isNotEmpty) {
+                    await _mediaChannel.invokeMethod('replyToNotification', {
+                      'notifId': notifId,
+                      'text': text,
+                    });
+                  }
+                } else if (data['type'] == 'clipboard_push') {
+                  final text = data['text'] as String?;
+                  if (text != null && text.isNotEmpty) {
+                    await Clipboard.setData(ClipboardData(text: text));
+                  }
+                }
+              } catch (_) {}
+            },
             onDone: () {
               _laptopSockets.remove(laptopId);
               onlineLaptopIps.remove(laptopId);
@@ -329,8 +457,12 @@ class AndroidTransferService extends ChangeNotifier {
   }
 
   static const _mediaChannel = MethodChannel('notchdrop/media');
+  static const _eventChannel = EventChannel('notchdrop/events');
   static const _imageExts = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.bmp'};
   static const _videoExts = {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.3gp'};
+  StreamSubscription<dynamic>? _nativeEventSub;
+  int? lastBatteryLevel;
+  bool lastBatteryCharging = false;
 
   Future<String> _resolveTargetDirForFile(String fileName) async {
     final ext = p.extension(fileName).toLowerCase();

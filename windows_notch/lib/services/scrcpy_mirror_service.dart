@@ -11,6 +11,8 @@ class ScrcpyMirrorService extends ChangeNotifier {
   bool isStarting = false;
   String? lastError;
   String? _lastPrewarmedIp;
+  bool _isRefreshingAdb = false;
+  DateTime _lastRefreshAt = DateTime.fromMillisecondsSinceEpoch(0);
   String? connectedAdbDeviceName;
   Timer? _watchTimer;
   Timer? _keyTimer;
@@ -76,12 +78,19 @@ class ScrcpyMirrorService extends ChangeNotifier {
 
   /// Silently checks connected ADB devices (for Notch pill name) & prewarms wireless ADB.
   Future<void> refreshAdbStatus({String? phoneIp}) async {
+    if (_isRefreshingAdb) return;
+    final now = DateTime.now();
+    final ipChanged = phoneIp != null && phoneIp != _lastPrewarmedIp;
+    if (!ipChanged && now.difference(_lastRefreshAt).inSeconds < 12) return;
+    _isRefreshingAdb = true;
+    _lastRefreshAt = now;
     try {
       final scrcpyPath = await _findRealScrcpyExe();
       final adbPath = await _findAdbExe(scrcpyPath ?? '');
       if (adbPath == null) return;
 
-      final devRes = await Process.run(adbPath, ['devices', '-l']);
+      final devRes = await Process.run(adbPath, ['devices', '-l'])
+          .timeout(const Duration(seconds: 3));
       final lines = (devRes.stdout as String).split('\n').skip(1);
       String? foundModel;
       for (final line in lines) {
@@ -89,12 +98,14 @@ class ScrcpyMirrorService extends ChangeNotifier {
         if (t.isEmpty) continue;
         final serial = t.split(RegExp(r'\s+')).first;
         if (t.contains('offline')) {
-          await Process.run(adbPath, ['disconnect', serial]);
+          await Process.run(adbPath, ['disconnect', serial])
+              .timeout(const Duration(seconds: 2));
         } else if (t.contains(' device ')) {
           final modelMatch = RegExp(r'model:(\S+)').firstMatch(t);
           foundModel = modelMatch?.group(1)?.replaceAll('_', ' ') ?? serial;
           if (!serial.contains(':')) {
-            await Process.run(adbPath, ['-s', serial, 'tcpip', '5555']);
+            await Process.run(adbPath, ['-s', serial, 'tcpip', '5555'])
+                .timeout(const Duration(seconds: 3));
           }
           break;
         }
@@ -103,12 +114,15 @@ class ScrcpyMirrorService extends ChangeNotifier {
         connectedAdbDeviceName = foundModel;
         notifyListeners();
       }
-      if (phoneIp != null && _lastPrewarmedIp != phoneIp) {
+      if (ipChanged) {
         _lastPrewarmedIp = phoneIp;
         await Process.run(adbPath, ['connect', '$phoneIp:5555'])
             .timeout(const Duration(seconds: 2));
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _isRefreshingAdb = false;
+    }
   }
 
   Future<void> prewarmWirelessAdb(String phoneIp) =>
@@ -166,7 +180,6 @@ class ScrcpyMirrorService extends ChangeNotifier {
         final usb = connected.where((s) => !s.contains(':')).toList();
         if (usb.isNotEmpty) {
           targetSerial = usb.first;
-          await Process.run(adbPath, ['-s', targetSerial, 'tcpip', '5555']);
         } else {
           final candidateIps = <String>{
             ...await Win32NotchHelper.getDefaultGatewayIps(),
@@ -209,14 +222,38 @@ class ScrcpyMirrorService extends ChangeNotifier {
       final winX = work.left + work.width - winW - rightMargin;
       final winY = work.top + topMargin;
 
+      bool isKirinOrHuawei = false;
+      if (adbPath != null && targetSerial != null) {
+        try {
+          final prop = await Process.run(adbPath, [
+            '-s',
+            targetSerial,
+            'shell',
+            'getprop ro.board.platform; getprop ro.product.manufacturer',
+          ]).timeout(const Duration(seconds: 2));
+          final pOut = (prop.stdout as String).toLowerCase();
+          if (pOut.contains('kirin') || pOut.contains('huawei')) {
+            isKirinOrHuawei = true;
+          }
+        } catch (_) {}
+      }
+
       final args = <String>[
         if (targetSerial != null) ...['-s', targetSerial],
         '--window-title=NovaDropMirror',
         '--window-x=$winX',
         '--window-y=$winY',
         '--window-height=$winH',
-        '--max-size=1024',
-        '--video-bit-rate=4M',
+        if (isKirinOrHuawei) ...[
+          '--video-codec=h264',
+          '--video-encoder=c2.android.avc.encoder',
+          '--max-size=800',
+          '--max-fps=30',
+          '--video-bit-rate=2M',
+        ] else ...[
+          '--max-size=1024',
+          '--video-bit-rate=4M',
+        ],
         '--no-audio',
         '--stay-awake',
       ];
