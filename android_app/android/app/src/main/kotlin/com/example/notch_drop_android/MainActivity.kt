@@ -99,23 +99,22 @@ class MainActivity : FlutterActivity() {
                         )
                         result.success(ok)
                     }
-                    "saveLaptopTarget" -> {
-                        val ip = call.argument<String>("laptopIp") ?: ""
-                        val devId = call.argument<String>("deviceId") ?: ""
-                        val devName = call.argument<String>("deviceName") ?: ""
-                        if (ip.isNotEmpty()) {
-                            NovaEventBus.saveTarget(
-                                applicationContext,
-                                ip,
-                                devId,
-                                devName
-                            )
-                        }
+                    "setLaptops" -> {
+                        NovaEventBus.setLaptops(
+                            applicationContext,
+                            call.argument<String>("deviceId") ?: "",
+                            call.argument<String>("deviceName") ?: "",
+                            call.argument<Map<String, String>>("keys") ?: emptyMap()
+                        )
                         result.success(true)
                     }
-                    "getEventsSince" -> {
-                        val since = (call.argument<Number>("since")?.toLong()) ?: 0L
-                        result.success(NovaEventBus.getEventsSince(since))
+                    "saveLaptopTarget" -> {
+                        val id = call.argument<String>("laptopId") ?: ""
+                        val ip = call.argument<String>("laptopIp") ?: ""
+                        if (id.isNotEmpty() && ip.isNotEmpty()) {
+                            NovaEventBus.saveTarget(applicationContext, id, ip)
+                        }
+                        result.success(true)
                     }
                     else -> result.notImplemented()
                 }

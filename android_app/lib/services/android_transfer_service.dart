@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:notch_shared/notch_protocol.dart';
+import 'package:notch_shared/notch_security.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -48,6 +49,9 @@ class AndroidTransferService extends ChangeNotifier {
   late String deviceId;
   String deviceName = 'Android Phone';
   late String saveDirectory;
+
+  late final NotchGate _gate = NotchGate(selfId: () => deviceId, keysFor: _keysFor);
+  final Map<WebSocket, NotchChannel> _channels = {};
 
   final List<PairedDevice> pairedLaptops = [];
   final List<ReceivedItem> recentItems = [];
@@ -98,10 +102,13 @@ class AndroidTransferService extends ChangeNotifier {
       try {
         final list = jsonDecode(rawLaptops) as List<dynamic>;
         for (final item in list) {
-          pairedLaptops.add(PairedDevice.fromJson(item as Map<String, dynamic>));
+          final d = PairedDevice.fromJson(item as Map<String, dynamic>);
+          // Older versions gave every laptop the same public key. Those must pair again.
+          if (isPairKey(d.pairToken)) pairedLaptops.add(d);
         }
       } catch (_) {}
     }
+    await _shareKeysWithNative();
 
     final rawRecent = prefs.getString(_prefRecentItems);
     if (rawRecent != null) {
@@ -135,12 +142,48 @@ class AndroidTransferService extends ChangeNotifier {
   }
 
   void _broadcastToLaptops(Map<String, dynamic> payload) {
-    final encoded = jsonEncode(payload);
     for (final ws in _laptopSockets.values) {
-      try {
-        ws.add(encoded);
-      } catch (_) {}
+      _tell(ws, payload);
     }
+  }
+
+  bool _tell(WebSocket ws, Map<String, dynamic> message) {
+    final channel = _channels[ws];
+    if (channel == null) return false;
+    try {
+      ws.add(channel.wrap(message));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Iterable<String> _keysFor(String laptopId) => [
+        for (final d in pairedLaptops)
+          if (d.deviceId == laptopId) d.pairToken,
+      ];
+
+  /// Gives the same keys to the native side, which sends alerts while this app is closed.
+  Future<void> _shareKeysWithNative() async {
+    try {
+      await _mediaChannel.invokeMethod('setLaptops', {
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'keys': {for (final d in pairedLaptops) d.deviceId: d.pairToken},
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _rememberLaptopIp(String laptopId, String ip) async {
+    try {
+      await _mediaChannel
+          .invokeMethod('saveLaptopTarget', {'laptopId': laptopId, 'laptopIp': ip});
+    } catch (_) {}
+  }
+
+  Future<void> _refuse(HttpRequest req) async {
+    req.response.statusCode = HttpStatus.forbidden;
+    await req.response.close();
   }
 
   Future<bool> isNotificationAccessEnabled() async {
@@ -227,24 +270,12 @@ class AndroidTransferService extends ChangeNotifier {
   Future<void> _handleRequest(HttpRequest req) async {
     try {
       if (req.method == 'GET' && req.uri.path == '/ping') {
-        final reportedLaptopIp = req.headers.value('x-laptop-ip') ??
-            req.connectionInfo?.remoteAddress.address ??
-            '';
-        final cleanIp = reportedLaptopIp.replaceFirst('::ffff:', '');
-        if (cleanIp.isNotEmpty && !cleanIp.startsWith('127.')) {
-          try {
-            await _mediaChannel.invokeMethod('saveLaptopTarget', {
-              'laptopIp': cleanIp,
-              'deviceId': deviceId,
-              'deviceName': deviceName,
-            });
-          } catch (_) {}
-        }
         req.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType.json
           ..write(jsonEncode({
             'app': 'notchdrop',
+            'v': notchProtocolVersion,
             'platform': 'android',
             'deviceId': deviceId,
             'name': deviceName,
@@ -253,95 +284,68 @@ class AndroidTransferService extends ChangeNotifier {
         return;
       }
 
-      if (req.method == 'GET' && req.uri.path == '/events') {
-        final token = req.headers.value(NotchHeaders.pairToken);
-        if (!_isAuthorizedToken(token, null)) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..close();
-          return;
-        }
-        final since = int.tryParse(req.uri.queryParameters['since'] ?? '0') ?? 0;
-        List<dynamic> events = [];
-        try {
-          events = await _mediaChannel.invokeMethod<List<dynamic>>(
-                'getEventsSince',
-                {'since': since},
-              ) ??
-              [];
-        } catch (_) {}
-        req.response
-          ..statusCode = HttpStatus.ok
-          ..headers.contentType = ContentType.json
-          ..write(jsonEncode({'events': events}))
-          ..close();
+      if (req.method == 'GET' && req.uri.path == '/hello') {
+        final answer =
+            _gate.hello(req.uri.queryParameters['from'], req.uri.queryParameters['cn']);
+        req.response.statusCode = answer == null ? HttpStatus.forbidden : HttpStatus.ok;
+        if (answer != null) req.response.write(jsonEncode(answer));
+        await req.response.close();
         return;
       }
 
       if (req.uri.path == '/ws' && WebSocketTransformer.isUpgradeRequest(req)) {
-        final token = req.uri.queryParameters['token'];
-        final laptopId = req.uri.queryParameters['deviceId'];
-        final laptopName = req.uri.queryParameters['name'] ?? 'Windows Laptop';
+        final session = _gate.checkRequest(req);
+        final laptopId = req.headers.value(NotchHeaders.deviceId);
+        if (session == null) return _refuse(req);
         final laptopPort = int.tryParse(req.uri.queryParameters['port'] ?? '') ??
             NotchPorts.windowsServer;
-        final reportedIp = req.uri.queryParameters['ip'];
-        final remoteIp = (reportedIp != null && reportedIp.isNotEmpty)
-            ? reportedIp
-            : (req.connectionInfo?.remoteAddress.address ?? '');
-
-        if (!_isAuthorizedToken(token, laptopId)) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..close();
-          return;
-        }
+        final remoteIp =
+            (req.connectionInfo?.remoteAddress.address ?? '').replaceFirst('::ffff:', '');
 
         final ws = await WebSocketTransformer.upgrade(req);
         if (laptopId != null) {
+          final channel = NotchChannel(session, isServer: true);
+          _channels[ws] = channel;
           _laptopSockets[laptopId] = ws;
-          final rawSocketIp = req.connectionInfo?.remoteAddress.address ?? '';
-          final socketIp = rawSocketIp.replaceFirst('::ffff:', '');
-          final cleanRemoteIp = remoteIp.replaceFirst('::ffff:', '');
-          final targetPushIp = socketIp.isNotEmpty ? socketIp : cleanRemoteIp;
-          onlineLaptopIps[laptopId] = targetPushIp;
-          try {
-            await _mediaChannel.invokeMethod('saveLaptopTarget', {
-              'laptopIp': targetPushIp,
-              'deviceId': deviceId,
-              'deviceName': deviceName,
-            });
-          } catch (_) {}
-          final idx = pairedLaptops.indexWhere((d) => d.deviceId == laptopId);
-          if (idx >= 0) {
-            pairedLaptops[idx].lastKnownIp = remoteIp;
-            pairedLaptops[idx].lastKnownPort = laptopPort;
-          } else {
-            pairedLaptops.add(PairedDevice(
-              deviceId: laptopId,
-              name: laptopName,
-              pairToken: token!,
-              platform: 'windows',
-              lastKnownIp: remoteIp,
-              lastKnownPort: laptopPort,
-            ));
-            await _saveLaptops();
+          onlineLaptopIps[laptopId] = remoteIp;
+          unawaited(_rememberLaptopIp(laptopId, remoteIp));
+          for (final d in pairedLaptops) {
+            if (d.deviceId != laptopId) continue;
+            d.lastKnownIp = remoteIp;
+            d.lastKnownPort = laptopPort;
           }
+          void forget() {
+            _channels.remove(ws);
+            // A newer socket from the same laptop stays.
+            if (!identical(_laptopSockets[laptopId], ws)) return;
+            _laptopSockets.remove(laptopId);
+            onlineLaptopIps.remove(laptopId);
+            notifyListeners();
+          }
+
           notifyListeners();
 
           if (lastBatteryLevel != null) {
-            ws.add(jsonEncode({
+            _tell(ws, {
               'type': 'battery',
               'deviceId': deviceId,
               'deviceName': deviceName,
               'level': lastBatteryLevel,
               'charging': lastBatteryCharging,
-            }));
+            });
           }
 
           ws.listen(
             (msg) async {
+              final Map<String, dynamic> data;
               try {
-                final data = jsonDecode(msg as String) as Map<String, dynamic>;
+                data = channel.unwrap(msg);
+              } catch (_) {
+                // Changed, repeated or foreign: this conversation cannot be trusted any more.
+                await ws.close();
+                return;
+              }
+              try {
                 if (data['type'] == 'reply_notification') {
                   final notifId = data['notifId'] as String?;
                   final text = data['text'] as String?;
@@ -359,29 +363,15 @@ class AndroidTransferService extends ChangeNotifier {
                 }
               } catch (_) {}
             },
-            onDone: () {
-              _laptopSockets.remove(laptopId);
-              onlineLaptopIps.remove(laptopId);
-              notifyListeners();
-            },
-            onError: (_) {
-              _laptopSockets.remove(laptopId);
-              onlineLaptopIps.remove(laptopId);
-              notifyListeners();
-            },
+            onDone: forget,
+            onError: (_) => forget(),
           );
         }
         return;
       }
 
       if (req.method == 'GET' && req.uri.path.startsWith('/pull/')) {
-        final token = req.headers.value(NotchHeaders.pairToken);
-        if (!_isAuthorizedToken(token, null)) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..close();
-          return;
-        }
+        if (_gate.checkRequest(req) == null) return _refuse(req);
         final transferId = req.uri.path.replaceFirst('/pull/', '');
         final file = _pendingPullFiles.remove(transferId);
         if (file == null || !await file.exists()) {
@@ -398,15 +388,7 @@ class AndroidTransferService extends ChangeNotifier {
       }
 
       if (req.method == 'POST' && req.uri.path == '/upload') {
-        final token = req.headers.value(NotchHeaders.pairToken);
-        final senderId = req.headers.value(NotchHeaders.deviceId);
-        if (!_isAuthorizedToken(token, senderId)) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..write('Unauthorized')
-            ..close();
-          return;
-        }
+        if (_gate.checkRequest(req, signed: uploadSigned) == null) return _refuse(req);
 
         final fileName =
             Uri.decodeComponent(req.headers.value(NotchHeaders.fileName) ?? 'file');
@@ -443,17 +425,6 @@ class AndroidTransferService extends ChangeNotifier {
           ..close();
       } catch (_) {}
     }
-  }
-
-  bool _isAuthorizedToken(String? token, String? deviceId) {
-    if (token == null || token.isEmpty) return false;
-    if (token == NotchPorts.lanKey) return true;
-    for (final d in pairedLaptops) {
-      if ((deviceId == null || d.deviceId == deviceId) && d.pairToken == token) {
-        return true;
-      }
-    }
-    return false;
   }
 
   static const _mediaChannel = MethodChannel('notchdrop/media');
@@ -589,11 +560,10 @@ class AndroidTransferService extends ChangeNotifier {
             final msg = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
             if (msg['app'] == 'notchdrop' && msg['platform'] == 'windows') {
               final laptopId = msg['deviceId'] as String?;
-              final laptopName = (msg['name'] as String?) ?? 'Windows Laptop';
               final laptopPort = (msg['port'] as num?)?.toInt() ?? NotchPorts.windowsServer;
               if (laptopId != null) {
                 final ip = dg.address.address;
-                _autoRegisterLaptop(laptopId, laptopName, ip, laptopPort);
+                unawaited(_checkLaptop(laptopId, ip, laptopPort));
               }
               final reply = utf8.encode(jsonEncode({
                 'app': 'notchdrop',
@@ -610,84 +580,93 @@ class AndroidTransferService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  void _autoRegisterLaptop(
-    String laptopId,
-    String laptopName,
-    String ip,
-    int port,
-  ) {
-    final idx = pairedLaptops.indexWhere((d) => d.deviceId == laptopId);
-    if (idx >= 0) {
-      pairedLaptops[idx].lastKnownIp = ip;
-      pairedLaptops[idx].lastKnownPort = port;
-    } else {
-      pairedLaptops.add(PairedDevice(
-        deviceId: laptopId,
-        name: laptopName,
-        pairToken: NotchPorts.lanKey,
-        platform: 'windows',
-        lastKnownIp: ip,
-        lastKnownPort: port,
-      ));
-      _saveLaptops();
+  final Set<String> _checking = {};
+
+  /// Anybody can announce a laptop's name on the network. It counts as online only after
+  /// it has proved that it holds the key.
+  Future<void> _checkLaptop(String laptopId, String ip, int port) async {
+    if (!isDeviceId(laptopId) || _keysFor(laptopId).isEmpty) return;
+    if (onlineLaptopIps[laptopId] == ip || !_checking.add(laptopId)) return;
+    final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+    try {
+      if (await _helloToLaptop(client, laptopId, ip, port) == null) return;
+      for (final d in pairedLaptops) {
+        if (d.deviceId != laptopId) continue;
+        d.lastKnownIp = ip;
+        d.lastKnownPort = port;
+      }
+      onlineLaptopIps[laptopId] = ip;
+      unawaited(_rememberLaptopIp(laptopId, ip));
+      notifyListeners();
+    } finally {
+      _checking.remove(laptopId);
+      client.close(force: true);
     }
-    onlineLaptopIps[laptopId] = ip;
-    notifyListeners();
   }
+
+  Future<NotchSession?> _helloToLaptop(
+          HttpClient client, String laptopId, String ip, int port) =>
+      sayHello(client,
+          host: ip, port: port, selfId: deviceId, peerId: laptopId, keys: _keysFor(laptopId));
 
   /// Pairs this Android phone with the Windows Laptop using the scanned QR JSON.
   Future<String?> pairFromQrJson(String rawJson) async {
     try {
       final data = jsonDecode(rawJson) as Map<String, dynamic>;
-      if (data['app'] != 'notchdrop') return 'Invalid NotchDrop QR code.';
+      if (data['app'] != 'notchdrop') return 'This is not a Nova Drop QR code.';
+      if (data['v'] != notchProtocolVersion) {
+        return 'Nova Drop on the laptop is another version. Update both apps, then scan again.';
+      }
 
       final laptopId = data['deviceId'] as String;
       final laptopName = (data['name'] as String?) ?? 'Windows Laptop';
-      final token = data['token'] as String;
+      final key = data['key'];
+      if (!isPairKey(key) || !isDeviceId(laptopId)) return 'This QR code is damaged.';
       final port = (data['port'] as num?)?.toInt() ?? NotchPorts.windowsServer;
       final ips = (data['ips'] as List<dynamic>).cast<String>();
 
-      String? workingIp;
-      for (final ip in ips) {
-        try {
-          final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-          final req = await client.postUrl(Uri.parse('http://$ip:$port/pair'));
-          req.headers.contentType = ContentType.json;
-          req.write(jsonEncode({
-            'deviceId': deviceId,
-            'name': deviceName,
-            'token': token,
-          }));
-          final res = await req.close().timeout(const Duration(seconds: 2));
-          if (res.statusCode == 200) {
-            workingIp = ip;
-            client.close();
-            break;
-          }
-          client.close();
-        } catch (_) {}
-      }
-
-      // Even if Windows Firewall blocks :48902 during /pair, save pairing locally
-      // so Laptop's outbound Gateway probe (:48900) connects automatically!
+      // Keep the key first: if Windows Firewall blocks the phone, the laptop comes to
+      // the phone by itself and proves the same key there.
       final peer = PairedDevice(
         deviceId: laptopId,
         name: laptopName,
-        pairToken: token,
+        pairToken: key as String,
         platform: 'windows',
-        lastKnownIp: workingIp ?? (ips.isNotEmpty ? ips.first : null),
+        lastKnownIp: ips.isNotEmpty ? ips.first : null,
         lastKnownPort: port,
       );
-      final idx = pairedLaptops.indexWhere((d) => d.deviceId == laptopId);
-      if (idx >= 0) {
-        pairedLaptops[idx] = peer;
-      } else {
-        pairedLaptops.add(peer);
+      pairedLaptops.removeWhere((d) => d.deviceId == laptopId);
+      pairedLaptops.add(peer);
+      onlineLaptopIps.remove(laptopId);
+      unawaited(_laptopSockets.remove(laptopId)?.close());
+      await _saveLaptops();
+      await _shareKeysWithNative();
+
+      String? workingIp;
+      for (final ip in ips) {
+        final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+        try {
+          final session = await _helloToLaptop(client, laptopId, ip, port);
+          if (session == null) continue;
+          final req = await client.postUrl(Uri.parse('http://$ip:$port/pair'));
+          req.headers.set(NotchHeaders.deviceName, Uri.encodeComponent(deviceName));
+          signRequest(req, session, deviceId, signed: const [NotchHeaders.deviceName]);
+          final res = await req.close().timeout(const Duration(seconds: 2));
+          if (res.statusCode == 200) {
+            workingIp = ip;
+            break;
+          }
+        } catch (_) {
+        } finally {
+          client.close(force: true);
+        }
       }
       if (workingIp != null) {
         onlineLaptopIps[laptopId] = workingIp;
+        peer.lastKnownIp = workingIp;
+        unawaited(_rememberLaptopIp(laptopId, workingIp));
+        await _saveLaptops();
       }
-      await _saveLaptops();
       notifyListeners();
       return null; // success
     } catch (e) {
@@ -734,16 +713,17 @@ class AndroidTransferService extends ChangeNotifier {
     if (targetIp != null && targetIp.isNotEmpty) {
       try {
         final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+        final session = await _helloToLaptop(client, target.deviceId, targetIp, targetPort);
+        if (session == null) throw const HttpException('No direct way to the laptop');
         final req = await client.postUrl(
           Uri.parse('http://$targetIp:$targetPort/upload'),
         );
         req.contentLength = totalBytes;
-        req.headers.set(NotchHeaders.pairToken, target.pairToken);
-        req.headers.set(NotchHeaders.deviceId, deviceId);
         req.headers.set(NotchHeaders.deviceName, Uri.encodeComponent(deviceName));
         req.headers.set(NotchHeaders.fileName, Uri.encodeComponent(fileName));
         req.headers.set(NotchHeaders.fileSize, totalBytes.toString());
         req.headers.set(NotchHeaders.transferId, transferId);
+        signRequest(req, session, deviceId, signed: uploadSigned);
 
         final sw = Stopwatch()..start();
         var sent = 0;
@@ -787,20 +767,20 @@ class AndroidTransferService extends ChangeNotifier {
     final ws = _laptopSockets[target.deviceId];
     if (ws != null) {
       _pendingPullFiles[transferId] = file;
-      ws.add(jsonEncode({
+      _tell(ws, {
         'type': 'pull_request',
         'transferId': transferId,
         'fileName': fileName,
         'fileSize': totalBytes,
         'peerName': deviceName,
-      }));
+      });
       currentTransfer = currentTransfer?.copyWith(
         status: TransferStatus.completed,
         transferredBytes: totalBytes,
       );
       notifyListeners();
     } else {
-      _setError('Laptop not connected. Turn on Hotspot & open NotchDrop on PC.');
+      _setError('Laptop not connected. Turn on Hotspot & open Nova Drop on PC.');
     }
   }
 

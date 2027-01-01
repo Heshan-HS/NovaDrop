@@ -1,6 +1,6 @@
 name: notch_shared
 description: Shared offline LAN/Hotspot discovery and high-speed transfer protocol for NotchDrop.
-version: 1.0.0
+version: 2.0.0
 publish_to: none
 
 environment:
@@ -8,3 +8,4 @@ environment:
 
 dependencies:
   path: ^1.9.0
+  pointycastle: ^3.9.1

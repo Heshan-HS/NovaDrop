@@ -6,6 +6,7 @@ import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:notch_shared/notch_protocol.dart';
+import 'package:notch_shared/notch_security.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -45,7 +46,7 @@ class PhoneAlert {
 /// multi-phone WebSockets, live notifications/calls/OTP, and reverse-pull.
 class PcTransferService extends ChangeNotifier {
   static const _prefDeviceId = 'notch_pc_device_id';
-  static const _prefPairToken = 'notch_pc_pair_token';
+  static const _prefLocalSecret = 'notch_pc_local_secret';
   static const _prefPairedDevices = 'notch_pc_paired_devices';
   static const _prefSaveDir = 'notch_pc_save_dir';
 
@@ -59,8 +60,14 @@ class PcTransferService extends ChangeNotifier {
 
   late String deviceId;
   late String deviceName;
-  late String pairToken;
   late String saveDirectory;
+
+  /// The key in the QR code on screen. It works for one phone and for ten minutes.
+  ({String key, DateTime until})? _offer;
+
+  /// Lets the notches on the other monitors talk to this one, and nobody else.
+  String _localSecret = '';
+  late final NotchGate _gate = NotchGate(selfId: () => deviceId, keysFor: _keysFor);
 
   final List<PairedDevice> pairedDevices = [];
   final Map<String, String> onlineDeviceIps = {}; // deviceId -> ip
@@ -114,12 +121,14 @@ class PcTransferService extends ChangeNotifier {
 
     final prefs = await SharedPreferences.getInstance();
     deviceId = prefs.getString(_prefDeviceId) ?? const Uuid().v4();
-    await prefs.setString(_prefDeviceId, deviceId);
-
     deviceName = Platform.localHostname;
-    pairToken = prefs.getString(_prefPairToken) ??
-        const Uuid().v4().replaceAll('-', '').substring(0, 24);
-    await prefs.setString(_prefPairToken, pairToken);
+    // Only the main notch writes settings. A second writer would put old values back.
+    if (!isFollower) {
+      await prefs.setString(_prefDeviceId, deviceId);
+      _localSecret = newPairKey();
+      await prefs.setString(_prefLocalSecret, _localSecret);
+      await prefs.remove('notch_pc_pair_token');
+    }
 
     final downloads = await getDownloadsDirectory();
     final defaultSave = p.join(
@@ -134,7 +143,9 @@ class PcTransferService extends ChangeNotifier {
       try {
         final list = jsonDecode(rawDevices) as List<dynamic>;
         for (final item in list) {
-          pairedDevices.add(PairedDevice.fromJson(item as Map<String, dynamic>));
+          final d = PairedDevice.fromJson(item as Map<String, dynamic>);
+          // Older versions gave every phone the same public key. Those must pair again.
+          if (isPairKey(d.pairToken)) pairedDevices.add(d);
         }
       } catch (_) {}
     }
@@ -164,7 +175,7 @@ class PcTransferService extends ChangeNotifier {
         'onlineDeviceIps': onlineDeviceIps,
         'activeTargetDeviceId': activeTargetDeviceId,
         'saveDirectory': saveDirectory,
-        'pairedDevices': pairedDevices.map((d) => d.toJson()).toList(),
+        'pairedDevices': pairedDevices.map((d) => {...d.toJson(), 'pairToken': ''}).toList(),
         'activeAlert': activeAlert == null
             ? null
             : {
@@ -218,8 +229,10 @@ class PcTransferService extends ChangeNotifier {
   Future<void> _connectFollowerSync() async {
     while (!_followerStopped) {
       try {
+        await _readLocalSecret();
         final ws = await WebSocket.connect(
           'ws://127.0.0.1:${NotchPorts.windowsServer}/notch-sync',
+          headers: {NotchHeaders.localSecret: _localSecret},
         ).timeout(const Duration(seconds: 2));
         await for (final raw in ws) {
           final data = jsonDecode(raw as String) as Map<String, dynamic>;
@@ -298,6 +311,20 @@ class PcTransferService extends ChangeNotifier {
     super.notifyListeners();
   }
 
+  Future<void> _readLocalSecret() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    _localSecret = prefs.getString(_prefLocalSecret) ?? '';
+  }
+
+  /// True only for this app's own notches. Web pages and other programs on this PC
+  /// can reach 127.0.0.1 too, but they do not have the secret.
+  bool _isOwnNotch(HttpRequest req) =>
+      (req.connectionInfo?.remoteAddress.isLoopback ?? false) &&
+      req.headers.value('origin') == null &&
+      _localSecret.isNotEmpty &&
+      sameText(req.headers.value(NotchHeaders.localSecret) ?? '', _localSecret);
+
   Future<void> sendFollowerAction(Map<String, dynamic> payload) =>
       _sendFollowerAction(payload);
 
@@ -308,6 +335,7 @@ class PcTransferService extends ChangeNotifier {
         Uri.parse('http://127.0.0.1:${NotchPorts.windowsServer}/notch-action'),
       );
       req.headers.contentType = ContentType.json;
+      req.headers.set(NotchHeaders.localSecret, _localSecret);
       req.write(jsonEncode(payload));
       await req.close();
     } catch (_) {
@@ -346,22 +374,72 @@ class PcTransferService extends ChangeNotifier {
     );
   }
 
-  /// Generates JSON payload for the Pairing QR Code shown inside the Notch.
+  /// The text of the QR code. Each call makes a new key, and the older code stops working.
   Future<String> buildPairingQrPayload() async {
-    final ips = await Win32NotchHelper.getLocalIpv4Addresses();
+    if (isFollower) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+      try {
+        final req = await client.getUrl(
+          Uri.parse('http://127.0.0.1:${NotchPorts.windowsServer}/notch-qr'),
+        );
+        req.headers.set(NotchHeaders.localSecret, _localSecret);
+        final res = await req.close();
+        if (res.statusCode != 200) throw const HttpException('No pairing code');
+        return await readShort(res);
+      } finally {
+        client.close(force: true);
+      }
+    }
+    final offer = (key: newPairKey(), until: DateTime.now().add(const Duration(minutes: 10)));
+    _offer = offer;
     return jsonEncode({
       'app': 'notchdrop',
-      'v': 1,
+      'v': notchProtocolVersion,
       'deviceId': deviceId,
       'name': deviceName,
-      'token': pairToken,
-      'ips': ips,
+      'key': offer.key,
+      'ips': await Win32NotchHelper.getLocalIpv4Addresses(),
       'port': NotchPorts.windowsServer,
     });
   }
 
+  String? get _offeredKey {
+    final o = _offer;
+    return o != null && o.until.isAfter(DateTime.now()) ? o.key : null;
+  }
+
+  Iterable<String> _keysFor(String phoneId) => [
+        for (final d in pairedDevices)
+          if (d.deviceId == phoneId) d.pairToken,
+        ?_offeredKey,
+      ];
+
+  /// Called when a phone has proved that it read the QR code on this screen.
+  Future<void> _finishPairing(String phoneId, String name, String key, String ip) async {
+    if (key != _offeredKey) return;
+    _offer = null;
+    final old = _phoneSockets.remove(phoneId);
+    _phoneSocketIps.remove(phoneId);
+    unawaited(old?.close());
+    await _upsertPairedDevice(
+      PairedDevice(
+        deviceId: phoneId,
+        name: name,
+        pairToken: key,
+        platform: 'android',
+        lastKnownIp: ip,
+        lastKnownPort: NotchPorts.androidServer,
+      ),
+      ip,
+    );
+  }
+
   Future<void> setSaveDirectory(String newDir) async {
     await Directory(newDir).create(recursive: true);
+    if (isFollower) {
+      await _sendFollowerAction({'action': 'setSaveDirectory', 'path': newDir});
+      return;
+    }
     saveDirectory = newDir;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefSaveDir, newDir);
@@ -384,8 +462,7 @@ class PcTransferService extends ChangeNotifier {
 
   Future<void> _handleHttpRequest(HttpRequest req) async {
     try {
-      if (req.uri.path == '/notch-sync' &&
-          (req.connectionInfo?.remoteAddress.isLoopback ?? false)) {
+      if (req.uri.path == '/notch-sync' && _isOwnNotch(req)) {
         final ws = await WebSocketTransformer.upgrade(req);
         _uiSyncSockets.add(ws);
         ws.add(jsonEncode(_buildSyncSnapshot()));
@@ -399,9 +476,13 @@ class PcTransferService extends ChangeNotifier {
         return;
       }
 
-      if (req.method == 'POST' &&
-          req.uri.path == '/notch-action' &&
-          (req.connectionInfo?.remoteAddress.isLoopback ?? false)) {
+      if (req.method == 'GET' && req.uri.path == '/notch-qr' && _isOwnNotch(req)) {
+        req.response.write(await buildPairingQrPayload());
+        await req.response.close();
+        return;
+      }
+
+      if (req.method == 'POST' && req.uri.path == '/notch-action' && _isOwnNotch(req)) {
         final body = await utf8.decoder.bind(req).join();
         final data = jsonDecode(body) as Map<String, dynamic>;
         final action = data['action'] as String?;
@@ -419,6 +500,8 @@ class PcTransferService extends ChangeNotifier {
           );
         } else if (action == 'setTarget') {
           selectTargetDevice(data['deviceId'] as String);
+        } else if (action == 'setSaveDirectory') {
+          await setSaveDirectory(data['path'] as String);
         } else if (action == 'sendPaths') {
           final paths = List<String>.from(data['paths'] as List? ?? const []);
           unawaited(sendPaths(paths));
@@ -441,6 +524,7 @@ class PcTransferService extends ChangeNotifier {
           ..headers.contentType = ContentType.json
           ..write(jsonEncode({
             'app': 'notchdrop',
+            'v': notchProtocolVersion,
             'platform': 'windows',
             'deviceId': deviceId,
             'name': deviceName,
@@ -449,50 +533,38 @@ class PcTransferService extends ChangeNotifier {
         return;
       }
 
+      if (req.method == 'GET' && req.uri.path == '/hello') {
+        final answer =
+            _gate.hello(req.uri.queryParameters['from'], req.uri.queryParameters['cn']);
+        req.response.statusCode = answer == null ? HttpStatus.forbidden : HttpStatus.ok;
+        if (answer != null) req.response.write(jsonEncode(answer));
+        await req.response.close();
+        return;
+      }
+
+      final phoneIp =
+          (req.connectionInfo?.remoteAddress.address ?? '').replaceFirst('::ffff:', '');
+
       if (req.method == 'POST' && req.uri.path == '/pair') {
-        final body = await utf8.decoder.bind(req).join();
-        final data = jsonDecode(body) as Map<String, dynamic>;
-        final token = data['token'] as String?;
-        if (token != pairToken) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..write('Invalid pair token')
-            ..close();
-          return;
-        }
-        final remoteIp = req.connectionInfo?.remoteAddress.address;
-        final peer = PairedDevice(
-          deviceId: data['deviceId'] as String,
-          name: (data['name'] as String?) ?? 'Android Phone',
-          pairToken: token!,
-          platform: 'android',
-          lastKnownIp: remoteIp,
-          lastKnownPort: NotchPorts.androidServer,
+        final session = _gate.checkRequest(req, signed: const [NotchHeaders.deviceName]);
+        if (session == null) return _refuse(req);
+        await _finishPairing(
+          req.headers.value(NotchHeaders.deviceId)!,
+          _readName(req, 'Android Phone'),
+          session.key,
+          phoneIp,
         );
-        await _upsertPairedDevice(peer, remoteIp);
-        req.response
-          ..statusCode = HttpStatus.ok
-          ..headers.contentType = ContentType.json
-          ..write(jsonEncode({
-            'status': 'paired',
-            'deviceId': deviceId,
-            'name': deviceName,
-          }))
-          ..close();
+        req.response.write(jsonEncode({'status': 'paired'}));
+        await req.response.close();
         return;
       }
 
       if (req.method == 'POST' && req.uri.path == '/event') {
-        final token = req.headers.value(NotchHeaders.pairToken);
-        if (!_isAuthorized(token, null)) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..close();
-          return;
-        }
-        final body = await utf8.decoder.bind(req).join();
-        final data = jsonDecode(body) as Map<String, dynamic>;
-        final phoneId = (data['deviceId'] as String?) ?? 'android';
+        final session = _gate.checkRequest(req);
+        final phoneId = req.headers.value(NotchHeaders.deviceId);
+        if (session == null || phoneId == null) return _refuse(req);
+        final data = jsonDecode(session.open(toServer, 0, await readShort(req)))
+            as Map<String, dynamic>;
         final type = data['type'] as String?;
         if (type == 'notification') {
           await _handleIncomingNotification(phoneId, data);
@@ -511,28 +583,19 @@ class PcTransferService extends ChangeNotifier {
       }
 
       if (req.method == 'POST' && req.uri.path == '/upload') {
-        final token = req.headers.value(NotchHeaders.pairToken);
-        final senderId = req.headers.value(NotchHeaders.deviceId);
-        if (!_isAuthorized(token, senderId)) {
-          req.response
-            ..statusCode = HttpStatus.forbidden
-            ..write('Unauthorized')
-            ..close();
-          return;
-        }
+        if (_gate.checkRequest(req, signed: uploadSigned) == null) return _refuse(req);
 
         final encodedName = req.headers.value(NotchHeaders.fileName) ?? 'received_file';
         final fileName = Uri.decodeComponent(encodedName);
         final totalBytes = int.tryParse(req.headers.value(NotchHeaders.fileSize) ?? '0') ?? 0;
         final transferId = req.headers.value(NotchHeaders.transferId) ?? const Uuid().v4();
-        final peerName = req.headers.value(NotchHeaders.deviceName) ?? 'Android Phone';
 
         await _receiveStreamToDisk(
           stream: req,
           transferId: transferId,
           fileName: fileName,
           totalBytes: totalBytes,
-          peerName: Uri.decodeComponent(peerName),
+          peerName: _readName(req, 'Android Phone'),
         );
 
         req.response
@@ -555,44 +618,62 @@ class PcTransferService extends ChangeNotifier {
     }
   }
 
-  bool _isAuthorized(String? token, String? senderId) {
-    if (token == null || token.isEmpty) return false;
-    if (token == NotchPorts.lanKey || token == pairToken) return true;
-    for (final d in pairedDevices) {
-      if ((senderId == null || d.deviceId == senderId) && d.pairToken == token) {
-        return true;
-      }
-    }
-    return false;
+  Future<void> _refuse(HttpRequest req) async {
+    req.response.statusCode = HttpStatus.forbidden;
+    await req.response.close();
   }
 
-  void _registerDiscoveredPhone(
+  String _readName(HttpRequest req, String fallback) {
+    try {
+      final name = Uri.decodeComponent(req.headers.value(NotchHeaders.deviceName) ?? '');
+      return name.isEmpty ? fallback : name;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  Future<NotchSession?> _helloToPhone(HttpClient client, String phoneId, String ip,
+          {int port = NotchPorts.androidServer}) =>
+      sayHello(client,
+          host: ip, port: port, selfId: deviceId, peerId: phoneId, keys: _keysFor(phoneId));
+
+  final Set<String> _checking = {};
+
+  /// Anybody can answer a ping with a phone's name. A phone counts as online only
+  /// after it has proved that it holds the key.
+  Future<bool> _checkPhone(
     String phoneId,
     String phoneName,
     String ip, {
     bool notify = true,
-  }) {
-    final idx = pairedDevices.indexWhere((d) => d.deviceId == phoneId);
-    late PairedDevice dev;
-    if (idx >= 0) {
-      dev = pairedDevices[idx];
-      dev.lastKnownIp = ip;
-    } else {
-      dev = PairedDevice(
-        deviceId: phoneId,
-        name: phoneName,
-        pairToken: NotchPorts.lanKey,
-        platform: 'android',
-        lastKnownIp: ip,
-        lastKnownPort: NotchPorts.androidServer,
-      );
-      pairedDevices.add(dev);
-      activeTargetDeviceId ??= phoneId;
-      _savePairedDevices();
+  }) async {
+    if (!isDeviceId(phoneId) || _keysFor(phoneId).isEmpty) return false;
+    if (_phoneSockets.containsKey(phoneId) &&
+        _phoneSocketIps[phoneId] == ip &&
+        _offeredKey == null) {
+      return true;
     }
-    onlineDeviceIps[phoneId] = ip;
-    _ensurePhoneWebSocket(phoneId, ip, dev.pairToken);
-    if (notify) notifyListeners();
+    if (!_checking.add('$phoneId@$ip')) return onlineDeviceIps[phoneId] == ip;
+    final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+    try {
+      final session = await _helloToPhone(client, phoneId, ip) ??
+          await _helloToPhone(client, phoneId, ip, port: NotchPorts.androidNative);
+      if (session == null) return false;
+      if (session.key == _offeredKey) {
+        await _finishPairing(phoneId, phoneName, session.key, ip);
+        return true;
+      }
+      for (final d in pairedDevices) {
+        if (d.deviceId == phoneId) d.lastKnownIp = ip;
+      }
+      onlineDeviceIps[phoneId] = ip;
+      unawaited(_ensurePhoneWebSocket(phoneId, ip));
+      if (notify) notifyListeners();
+      return true;
+    } finally {
+      _checking.remove('$phoneId@$ip');
+      client.close(force: true);
+    }
   }
 
   Future<void> _upsertPairedDevice(PairedDevice peer, String? ip) async {
@@ -605,7 +686,7 @@ class PcTransferService extends ChangeNotifier {
     if (ip != null) {
       onlineDeviceIps[peer.deviceId] = ip;
       activeTargetDeviceId ??= peer.deviceId;
-      _ensurePhoneWebSocket(peer.deviceId, ip, peer.pairToken);
+      unawaited(_ensurePhoneWebSocket(peer.deviceId, ip));
     }
     await _savePairedDevices();
     notifyListeners();
@@ -630,7 +711,7 @@ class PcTransferService extends ChangeNotifier {
               final name = (msg['name'] as String?) ?? 'Android Phone';
               if (id != null) {
                 final ip = dg.address.address;
-                _registerDiscoveredPhone(id, name, ip);
+                unawaited(_checkPhone(id, name, ip));
               }
             }
           } catch (_) {}
@@ -658,16 +739,18 @@ class PcTransferService extends ChangeNotifier {
       final phoneId = entry.key;
       final ip = entry.value;
       final since = _lastEventSeq[phoneId] ?? 0;
-      for (final port in [48903, NotchPorts.androidServer]) {
+      {
         final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 800);
         try {
+          final session = await _helloToPhone(client, phoneId, ip, port: NotchPorts.androidNative);
+          if (session == null) continue;
           final req = await client.getUrl(
-            Uri.parse('http://$ip:$port/events?since=$since'),
+            Uri.parse('http://$ip:${NotchPorts.androidNative}/events?since=$since'),
           );
-          req.headers.set(NotchHeaders.pairToken, NotchPorts.lanKey);
+          signRequest(req, session, deviceId);
           final res = await req.close().timeout(const Duration(milliseconds: 900));
           if (res.statusCode == 200) {
-            final body = await utf8.decoder.bind(res).join();
+            final body = session.open(toClient, 0, await readShort(res));
             final json = jsonDecode(body) as Map<String, dynamic>;
             final list = (json['events'] as List<dynamic>?) ?? [];
             for (final raw in list) {
@@ -690,7 +773,6 @@ class PcTransferService extends ChangeNotifier {
                 _handleBatteryEvent(phoneId, data);
               }
             }
-            break; // succeeded on this port
           }
         } catch (_) {
         } finally {
@@ -758,8 +840,9 @@ class PcTransferService extends ChangeNotifier {
     await Future.wait(priorityIps.map((ip) async {
       final result = await _pingPhone(ip, timeoutMs: 1500);
       if (result != null) {
-        _registerDiscoveredPhone(result.id, result.name, ip, notify: false);
-        seenOnline[result.id] = ip;
+        if (await _checkPhone(result.id, result.name, ip, notify: false)) {
+          seenOnline[result.id] = ip;
+        }
       }
     }));
 
@@ -768,8 +851,9 @@ class PcTransferService extends ChangeNotifier {
       await Future.wait(batch.map((ip) async {
         final result = await _pingPhone(ip, timeoutMs: 350);
         if (result != null) {
-          _registerDiscoveredPhone(result.id, result.name, ip, notify: false);
-          seenOnline[result.id] = ip;
+          if (await _checkPhone(result.id, result.name, ip, notify: false)) {
+            seenOnline[result.id] = ip;
+          }
         }
       }));
     }
@@ -789,20 +873,16 @@ class PcTransferService extends ChangeNotifier {
 
   Future<({String id, String name})?> _pingPhone(String ip,
       {int timeoutMs = 450}) async {
-    final localIps = await Win32NotchHelper.getLocalIpv4Addresses();
-    for (final port in [NotchPorts.androidServer, 48903]) {
+    for (final port in [NotchPorts.androidServer, NotchPorts.androidNative]) {
       final client = HttpClient()
         ..connectionTimeout = Duration(milliseconds: timeoutMs);
       try {
         final req = await client.getUrl(Uri.parse('http://$ip:$port/ping'));
-        if (localIps.isNotEmpty) {
-          req.headers.set('x-laptop-ip', localIps.first);
-        }
         final res = await req
             .close()
             .timeout(Duration(milliseconds: timeoutMs + 150));
         if (res.statusCode == 200) {
-          final body = await utf8.decoder.bind(res).join();
+          final body = await readShort(res, limit: 8192);
           final json = jsonDecode(body) as Map<String, dynamic>;
           if (json['app'] == 'notchdrop' && json['platform'] == 'android') {
             final phoneId = json['deviceId'] as String?;
@@ -820,8 +900,16 @@ class PcTransferService extends ChangeNotifier {
 
   /// Maintains outbound WebSockets to ALL online Android phones so notifications,
   /// calls, OTPs, quick replies, and reverse-pull file transfers work seamlessly.
-  Future<void> _ensurePhoneWebSocket(
-      String phoneId, String phoneIp, String token) async {
+  final Map<WebSocket, NotchChannel> _channels = {};
+
+  bool _tell(WebSocket ws, Map<String, dynamic> message) {
+    final channel = _channels[ws];
+    if (channel == null) return false;
+    ws.add(channel.wrap(message));
+    return true;
+  }
+
+  Future<void> _ensurePhoneWebSocket(String phoneId, String phoneIp) async {
     if (_phoneSockets.containsKey(phoneId) && _phoneSocketIps[phoneId] == phoneIp) {
       return;
     }
@@ -830,29 +918,46 @@ class PcTransferService extends ChangeNotifier {
     } catch (_) {}
 
     _phoneSocketIps[phoneId] = phoneIp;
+    final client = HttpClient()..connectionTimeout = const Duration(milliseconds: 1500);
     try {
-      final localIps = await Win32NotchHelper.getLocalIpv4Addresses();
-      final wsUrl = Uri.parse(
-        'ws://$phoneIp:${NotchPorts.androidServer}/ws'
-        '?token=${Uri.encodeComponent(token)}'
-        '&deviceId=${Uri.encodeComponent(deviceId)}'
-        '&name=${Uri.encodeComponent(deviceName)}'
-        '&port=${NotchPorts.windowsServer}'
-        '&ip=${Uri.encodeComponent(localIps.isNotEmpty ? localIps.first : '')}',
-      );
-      final ws = await WebSocket.connect(wsUrl.toString())
-          .timeout(const Duration(seconds: 3));
+      final session = await _helloToPhone(client, phoneId, phoneIp);
+      if (session == null) throw const HttpException('Not the paired phone');
+      const path = '/ws?port=${NotchPorts.windowsServer}';
+      final ws = await WebSocket.connect(
+        'ws://$phoneIp:${NotchPorts.androidServer}$path',
+        headers: {
+          NotchHeaders.deviceId: deviceId,
+          NotchHeaders.nonce: session.serverNonce,
+          NotchHeaders.signature: session.sign('GET', path, deviceId, const []),
+        },
+      ).timeout(const Duration(seconds: 3));
+      final channel = NotchChannel(session, isServer: false);
       _phoneSockets[phoneId] = ws;
+      _channels[ws] = channel;
+      void forget() {
+        _channels.remove(ws);
+        // A newer socket to the same phone stays.
+        if (!identical(_phoneSockets[phoneId], ws)) return;
+        _phoneSockets.remove(phoneId);
+        _phoneSocketIps.remove(phoneId);
+      }
 
       ws.listen(
         (message) async {
+          final Map<String, dynamic> data;
           try {
-            final data = jsonDecode(message as String) as Map<String, dynamic>;
+            data = channel.unwrap(message);
+          } catch (_) {
+            // Changed, repeated or foreign: this conversation cannot be trusted any more.
+            await ws.close();
+            return;
+          }
+          try {
             final type = data['type'] as String?;
             if (type == 'pull_request') {
               await _pullFromPhone(
+                phoneId: phoneId,
                 phoneIp: phoneIp,
-                token: token,
                 transferId: data['transferId'] as String,
                 fileName: data['fileName'] as String,
                 totalBytes: (data['fileSize'] as num?)?.toInt() ?? 0,
@@ -871,18 +976,14 @@ class PcTransferService extends ChangeNotifier {
             debugPrint('WS message error: $e');
           }
         },
-        onDone: () {
-          _phoneSockets.remove(phoneId);
-          _phoneSocketIps.remove(phoneId);
-        },
-        onError: (_) {
-          _phoneSockets.remove(phoneId);
-          _phoneSocketIps.remove(phoneId);
-        },
+        onDone: forget,
+        onError: (_) => forget(),
       );
     } catch (_) {
       _phoneSockets.remove(phoneId);
       _phoneSocketIps.remove(phoneId);
+    } finally {
+      client.close();
     }
   }
 
@@ -1035,11 +1136,13 @@ class PcTransferService extends ChangeNotifier {
     }
     final ws = _phoneSockets[phoneId];
     if (ws == null || replyText.trim().isEmpty) return false;
-    ws.add(jsonEncode({
+    if (!_tell(ws, {
       'type': 'reply_notification',
       'notifId': notifId,
       'text': replyText.trim(),
-    }));
+    })) {
+      return false;
+    }
     dismissAlert();
     return true;
   }
@@ -1055,16 +1158,12 @@ class PcTransferService extends ChangeNotifier {
         ? _phoneSockets[target.deviceId]
         : (_phoneSockets.values.isNotEmpty ? _phoneSockets.values.first : null);
     if (ws == null || text.trim().isEmpty) return false;
-    ws.add(jsonEncode({
-      'type': 'clipboard_push',
-      'text': text,
-    }));
-    return true;
+    return _tell(ws, {'type': 'clipboard_push', 'text': text});
   }
 
   Future<void> _pullFromPhone({
+    required String phoneId,
     required String phoneIp,
-    required String token,
     required String transferId,
     required String fileName,
     required int totalBytes,
@@ -1072,10 +1171,12 @@ class PcTransferService extends ChangeNotifier {
   }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
+      final session = await _helloToPhone(client, phoneId, phoneIp);
+      if (session == null) return;
       final req = await client.getUrl(
         Uri.parse('http://$phoneIp:${NotchPorts.androidServer}/pull/$transferId'),
       );
-      req.headers.set(NotchHeaders.pairToken, token);
+      signRequest(req, session, deviceId);
       final res = await req.close();
       if (res.statusCode == 200) {
         await _receiveStreamToDisk(
@@ -1228,16 +1329,20 @@ class PcTransferService extends ChangeNotifier {
     var lastNotifyMs = 0;
 
     try {
+      final session = await _helloToPhone(client, target.deviceId, targetIp);
+      if (session == null) {
+        throw const HttpException('Could not confirm the phone. Open Nova Drop on it, '
+            'or scan the QR code again.');
+      }
       final req = await client.postUrl(
         Uri.parse('http://$targetIp:${NotchPorts.androidServer}/upload'),
       );
       req.contentLength = totalBytes;
-      req.headers.set(NotchHeaders.pairToken, target.pairToken);
-      req.headers.set(NotchHeaders.deviceId, deviceId);
       req.headers.set(NotchHeaders.deviceName, Uri.encodeComponent(deviceName));
       req.headers.set(NotchHeaders.fileName, Uri.encodeComponent(fileName));
       req.headers.set(NotchHeaders.fileSize, totalBytes.toString());
       req.headers.set(NotchHeaders.transferId, transferId);
+      signRequest(req, session, deviceId, signed: uploadSigned);
 
       await for (final chunk in file.openRead()) {
         req.add(chunk);

@@ -10,11 +10,11 @@ import android.util.Log
 import io.flutter.plugin.common.EventChannel
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -27,6 +27,8 @@ import java.util.concurrent.atomic.AtomicLong
  *  1) Flutter EventChannel / WebSocket when UI is in foreground
  *  2) Direct Kotlin HTTP POST /event over Wi-Fi (bypassing VPN)
  *  3) Native Kotlin HTTP server on :48903 (runs independently of Flutter UI isolate!)
+ *
+ * Every event is encrypted for one paired laptop. See NovaCrypto.
  */
 object NovaEventBus {
     private const val TAG = "NovaDropNative"
@@ -34,7 +36,8 @@ object NovaEventBus {
     private const val KEY_LAPTOP_IP = "last_laptop_ip"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_NAME = "device_name"
-    private const val LAN_TOKEN = "notchdrop-private-lan-2026"
+    private const val KEY_LAPTOP_ID = "last_laptop_id"
+    private const val KEY_LAPTOPS = "laptop_keys"
     private const val NATIVE_EVENT_PORT = 48903
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -42,6 +45,12 @@ object NovaEventBus {
     private val seqCounter = AtomicLong(0)
     private val eventBuffer = CopyOnWriteArrayList<Map<String, Any?>>()
     private val serverStarted = AtomicBoolean(false)
+    private val gate = NovaCrypto.Gate { id -> laptopKey(id) }
+
+    /** Few helpers only, so a flood of connections cannot use up the phone. */
+    private val helpers = java.util.concurrent.ThreadPoolExecutor(
+        0, 8, 10, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.SynchronousQueue()
+    )
 
     @Volatile
     private var appContext: Context? = null
@@ -62,52 +71,11 @@ object NovaEventBus {
                 Log.i(TAG, "Native event server listening on :$NATIVE_EVENT_PORT")
                 while (true) {
                     val sock = server.accept()
-                    Thread {
-                        try {
-                            sock.soTimeout = 2000
-                            val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                            val requestLine = reader.readLine() ?: ""
-                            var line: String?
-                            while (true) {
-                                line = reader.readLine()
-                                if (line == null || line.isEmpty()) break
-                            }
-                            val jsonBody = if (requestLine.startsWith("GET /ping")) {
-                                val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                                val model = android.os.Build.MODEL ?: "Android"
-                                val devId = prefs?.getString(KEY_DEVICE_ID, null) ?: "android_${model.replace(" ", "_")}"
-                                val devName = prefs?.getString(KEY_DEVICE_NAME, null) ?: model
-                                JSONObject()
-                                    .put("app", "notchdrop")
-                                    .put("platform", "android")
-                                    .put("deviceId", devId)
-                                    .put("name", devName)
-                                    .toString()
-                            } else {
-                                var since = 0L
-                                val m = Regex("""since=(\d+)""").find(requestLine)
-                                if (m != null) since = m.groupValues[1].toLongOrNull() ?: 0L
-
-                                val list = getEventsSince(since)
-                                val arr = JSONArray()
-                                for (item in list) arr.put(JSONObject(item))
-                                JSONObject().put("events", arr).toString()
-                            }
-                            val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
-
-                            val out = sock.getOutputStream()
-                            val headers = "HTTP/1.1 200 OK\r\n" +
-                                "Content-Type: application/json\r\n" +
-                                "Content-Length: ${bodyBytes.size}\r\n" +
-                                "Connection: close\r\n\r\n"
-                            out.write(headers.toByteArray(Charsets.US_ASCII))
-                            out.write(bodyBytes)
-                            out.flush()
-                        } catch (_: Exception) {
-                        } finally {
-                            try { sock.close() } catch (_: Exception) {}
-                        }
-                    }.start()
+                    try {
+                        helpers.execute { answer(sock) }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        try { sock.close() } catch (_: Exception) {}
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Native server error: ${e.message}")
@@ -116,14 +84,106 @@ object NovaEventBus {
         }.start()
     }
 
-    fun saveTarget(context: Context, laptopIp: String, deviceId: String, deviceName: String) {
-        Log.i(TAG, "Saved laptop target IP=$laptopIp device=$deviceName")
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_LAPTOP_IP, laptopIp)
+    private fun prefs(context: Context?) =
+        (context ?: appContext)?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun laptopKey(id: String): String? = try {
+        JSONObject(prefs(null)?.getString(KEY_LAPTOPS, null) ?: "{}")
+            .optString(id).takeIf { NovaCrypto.isKey(it) }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Reads only the first lines of a request, and not more than 8 KB of them. */
+    private fun readHead(input: InputStream): List<String> {
+        val text = StringBuilder()
+        while (text.length < 8192) {
+            val c = input.read()
+            if (c < 0) break
+            text.append(c.toChar())
+            if (text.endsWith("\r\n\r\n")) break
+        }
+        return text.split("\r\n")
+    }
+
+    private fun answer(sock: Socket) {
+        try {
+            sock.soTimeout = 2000
+            val lines = readHead(sock.getInputStream())
+            val first = lines.first().split(" ")
+            val method = first.getOrElse(0) { "" }
+            val path = first.getOrElse(1) { "" }
+            val headers = lines.drop(1).filter { it.contains(':') }.associate {
+                it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim()
+            }
+            val selfId = prefs(null)?.getString(KEY_DEVICE_ID, null)
+            val body: String? = when {
+                method != "GET" || selfId == null -> null
+                path == "/ping" -> JSONObject()
+                    .put("app", "notchdrop")
+                    .put("v", 2)
+                    .put("platform", "android")
+                    .put("deviceId", selfId)
+                    .put("name", prefs(null)?.getString(KEY_DEVICE_NAME, null) ?: android.os.Build.MODEL)
+                    .toString()
+                path.startsWith("/hello?") -> gate.hello(
+                    NovaCrypto.queryValue(path, "from"),
+                    NovaCrypto.queryValue(path, "cn"),
+                    selfId
+                )?.let { (sn, proof) ->
+                    JSONObject()
+                        .put("v", 2)
+                        .put("id", selfId)
+                        .put("sn", sn)
+                        .put("proofs", JSONArray().put(proof))
+                        .toString()
+                }
+                path.startsWith("/events?") -> {
+                    val laptopId = headers["x-notch-device-id"]
+                    gate.check(method, path, laptopId, headers["x-notch-nonce"], headers["x-notch-signature"])
+                        ?.let { session ->
+                            appContext?.let { c ->
+                                saveTarget(c, laptopId!!, sock.inetAddress.hostAddress ?: "")
+                            }
+                            val since = NovaCrypto.queryValue(path, "since")?.toLongOrNull() ?: 0L
+                            val arr = JSONArray()
+                            for (item in getEventsSince(since)) arr.put(JSONObject(item))
+                            session.seal(NovaCrypto.TO_CLIENT, 0, JSONObject().put("events", arr).toString())
+                        }
+                }
+                else -> null
+            }
+            val bytes = (body ?: "").toByteArray(Charsets.UTF_8)
+            val out = sock.getOutputStream()
+            out.write(
+                ("HTTP/1.1 ${if (body == null) "403 Forbidden" else "200 OK"}\r\n" +
+                    "Content-Type: application/json\r\n" +
+                    "Content-Length: ${bytes.size}\r\n" +
+                    "Connection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+            )
+            out.write(bytes)
+            out.flush()
+        } catch (_: Exception) {
+        } finally {
+            try { sock.close() } catch (_: Exception) {}
+        }
+    }
+
+    /** Replaces every key at once, so a laptop that was removed cannot ask again. */
+    fun setLaptops(context: Context, deviceId: String, deviceName: String, keys: Map<String, String>) {
+        appContext = context.applicationContext
+        prefs(context)!!.edit()
             .putString(KEY_DEVICE_ID, deviceId)
             .putString(KEY_DEVICE_NAME, deviceName)
+            .putString(KEY_LAPTOPS, JSONObject(keys).toString())
             .apply()
+    }
+
+    /** Call only after the laptop has proved its key. Alerts go to this address. */
+    fun saveTarget(context: Context, laptopId: String, laptopIp: String) {
+        val p = prefs(context)!!
+        if (p.getString(KEY_LAPTOP_ID, null) == laptopId && p.getString(KEY_LAPTOP_IP, null) == laptopIp) return
+        p.edit().putString(KEY_LAPTOP_ID, laptopId).putString(KEY_LAPTOP_IP, laptopIp).apply()
     }
 
     fun getEventsSince(sinceSeq: Long): List<Map<String, Any?>> {
@@ -177,7 +237,10 @@ object NovaEventBus {
         if (context == null) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val laptopIp = prefs.getString(KEY_LAPTOP_IP, null)
-        if (laptopIp == null) {
+        val laptopId = prefs.getString(KEY_LAPTOP_ID, null)
+        val selfId = prefs.getString(KEY_DEVICE_ID, null)
+        val key = laptopId?.let { laptopKey(it) }
+        if (laptopIp == null || laptopId == null || selfId == null || key == null) {
             Log.w(TAG, "No saved laptopIp yet for direct push (buffered at seq=$seq)")
             return
         }
@@ -185,43 +248,79 @@ object NovaEventBus {
         bgExecutor.execute {
             try {
                 val cleanIp = laptopIp.removePrefix("::ffff:")
-                val url = URL("http://$cleanIp:48902/event")
                 val wifiNet = findWifiNetwork(context)
-                var sent = false
-                if (wifiNet != null) {
-                    try {
-                        val conn = wifiNet.openConnection(url) as HttpURLConnection
-                        sendJsonPost(conn, stored)
-                        sent = true
-                        Log.i(TAG, "Direct WiFi POST OK -> $cleanIp:48902/event")
-                    } catch (e: Exception) {
-                        Log.w(TAG, "WiFi POST failed: ${e.message}")
-                    }
+                val open: (String, Network?) -> HttpURLConnection = { path, net ->
+                    val url = URL("http://$cleanIp:48902$path")
+                    (net?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
                 }
-                if (!sent) {
-                    val conn = url.openConnection() as HttpURLConnection
-                    sendJsonPost(conn, stored)
-                    Log.i(TAG, "Fallback POST OK -> $cleanIp:48902/event")
+                val sent = wifiNet != null && try {
+                    sendEvent({ open(it, wifiNet) }, selfId, laptopId, key, stored)
+                } catch (e: Exception) {
+                    Log.w(TAG, "WiFi POST failed: ${e.message}")
+                    false
                 }
+                if (!sent) sendEvent({ open(it, null) }, selfId, laptopId, key, stored)
             } catch (e: Exception) {
                 Log.w(TAG, "All POST attempts failed: ${e.message}")
             }
         }
     }
 
-    private fun sendJsonPost(conn: HttpURLConnection, payload: Map<String, Any?>) {
-        conn.apply {
+    /** Sends one event only after the other side has proved that it is the paired laptop. */
+    private fun sendEvent(
+        open: (String) -> HttpURLConnection,
+        selfId: String,
+        laptopId: String,
+        key: String,
+        payload: Map<String, Any?>
+    ): Boolean {
+        val cn = NovaCrypto.newNonce()
+        val hello = open("/hello?from=$selfId&cn=$cn").apply {
+            connectTimeout = 2000
+            readTimeout = 2000
+            instanceFollowRedirects = false
+        }
+        val session = try {
+            if (hello.responseCode != 200) return false
+            val text = hello.inputStream.use { input ->
+                val buf = ByteArray(8192)
+                var n = 0
+                while (n < buf.size) {
+                    val got = input.read(buf, n, buf.size - n)
+                    if (got < 0) break
+                    n += got
+                }
+                String(buf, 0, n, Charsets.UTF_8)
+            }
+            val json = JSONObject(text)
+            val sn = json.optString("sn")
+            if (json.optString("id") != laptopId || !NovaCrypto.isNonce(sn)) return false
+            val s = NovaCrypto.Session(key, cn, sn)
+            val mine = s.proof(laptopId, selfId)
+            val proofs = json.optJSONArray("proofs") ?: return false
+            if ((0 until proofs.length()).none { NovaCrypto.same(proofs.optString(it), mine) }) return false
+            s
+        } finally {
+            hello.disconnect()
+        }
+        val post = open("/event").apply {
             requestMethod = "POST"
             connectTimeout = 2000
             readTimeout = 2000
+            instanceFollowRedirects = false
             doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("x-notch-token", LAN_TOKEN)
+            setRequestProperty("Content-Type", "text/plain")
+            setRequestProperty("x-notch-device-id", selfId)
+            setRequestProperty("x-notch-nonce", session.sn)
+            setRequestProperty("x-notch-signature", session.sign("POST", "/event", selfId))
         }
-        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-            writer.write(JSONObject(payload).toString())
+        return try {
+            OutputStreamWriter(post.outputStream, Charsets.UTF_8).use {
+                it.write(session.seal(NovaCrypto.TO_SERVER, 0, JSONObject(payload).toString()))
+            }
+            post.responseCode == 200
+        } finally {
+            post.disconnect()
         }
-        conn.responseCode
-        conn.disconnect()
     }
 }

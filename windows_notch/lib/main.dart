@@ -889,7 +889,9 @@ class _DynamicNotchShellState extends State<DynamicNotchShell>
                 child: Text(
                   online
                       ? 'Connected: $phoneName'
-                      : 'Searching Hotspot / Wi-Fi...',
+                      : (_service.pairedDevices.isEmpty
+                          ? 'Pair your phone once to start'
+                          : 'Searching Hotspot / Wi-Fi...'),
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontSize: 12,
@@ -900,7 +902,10 @@ class _DynamicNotchShellState extends State<DynamicNotchShell>
               ),
               _pillButton(Icons.upload_file_rounded, 'Send', _pickAndSendFile),
               const SizedBox(width: 4),
-              _pillButton(Icons.content_paste_go_rounded, 'Paste', _pushClipboardToPhone),
+              if (_service.pairedDevices.isEmpty)
+                _pillButton(Icons.qr_code_rounded, 'Pair', _openQrMode)
+              else
+                _pillButton(Icons.content_paste_go_rounded, 'Paste', _pushClipboardToPhone),
               const SizedBox(width: 4),
               _pillButton(
                 _mirrorService.isMirroring
@@ -1553,7 +1558,7 @@ class _DynamicNotchShellState extends State<DynamicNotchShell>
           ),
           const SizedBox(height: 6),
           Text(
-            'Connect Laptop to Phone Hotspot first, then scan.',
+            'Connect to the phone hotspot first. This code works once.',
             style: TextStyle(fontSize: 11, color: Colors.white.withValues(alpha: 0.7)),
             textAlign: TextAlign.center,
           ),

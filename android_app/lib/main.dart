@@ -316,7 +316,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       Text(
                         connected
                             ? 'Connected: ${laptop?.name ?? 'Laptop'}'
-                            : 'Searching for Laptop...',
+                            : (_service.pairedLaptops.isEmpty
+                                ? 'Pair your laptop once to start'
+                                : 'Searching for Laptop...'),
                         style: const TextStyle(
                             fontSize: 15, fontWeight: FontWeight.w600),
                       ),
@@ -324,7 +326,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       Text(
                         connected
                             ? 'Hotspot LAN Ready • Background: ${_bgServiceRunning ? "ON" : "OFF"}'
-                            : 'Turn on Hotspot & open Nova Drop on Laptop (auto-connects)',
+                            : (_service.pairedLaptops.isEmpty
+                                ? 'Open the laptop notch, press Pair, then tap the scan button above'
+                                : 'Turn on Hotspot & open Nova Drop on Laptop (auto-connects)'),
                         style: TextStyle(
                           fontSize: 12,
                           color: Colors.white.withValues(alpha: 0.65),

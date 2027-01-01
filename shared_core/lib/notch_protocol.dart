@@ -6,12 +6,16 @@ class NotchPorts {
   static const int androidServer = 48900;
   static const int udpDiscovery = 48901;
   static const int windowsServer = 48902;
-  static const String lanKey = 'notchdrop-private-lan-2026';
+
+  /// Android's own listener for alerts, which also runs while the app is closed.
+  static const int androidNative = 48903;
 }
 
 /// Shared HTTP headers (lowercase for dart:io HttpHeaders compatibility).
 class NotchHeaders {
-  static const String pairToken = 'x-notch-token';
+  static const String nonce = 'x-notch-nonce';
+  static const String signature = 'x-notch-signature';
+  static const String localSecret = 'x-notch-local';
   static const String deviceId = 'x-notch-device-id';
   static const String deviceName = 'x-notch-device-name';
   static const String fileName = 'x-notch-file-name';
