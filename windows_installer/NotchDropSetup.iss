@@ -1,6 +1,6 @@
 ; Nova Drop Windows Installer Script (Inno Setup 6)
 #define MyAppName "Nova Drop"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "notch_drop_pc.exe"
 
 [Setup]
